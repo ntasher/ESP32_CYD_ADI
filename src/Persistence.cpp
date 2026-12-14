@@ -1,258 +1,313 @@
 #include "Persistence.h"
 #include <Preferences.h>
+#include <math.h>
 
-Preferences prefs;
-
+// Safe float sanitizer to guard against corrupted/NaN NVS entries
+static inline float sanitizeFloat(float v, float fallback) {
+    return isfinite(v) ? v : fallback;
+}
 
 void saveNorthOffset(float offset) {
-    Preferences prefs;
-    if (prefs.begin("flight-inst", false)) {
-        prefs.putFloat("nOffset", offset);
-        prefs.end();
+    if (!isfinite(offset)) return;
+    Preferences p;
+    if (p.begin("flight-inst", false)) {
+        p.putFloat("nOffset", offset);
+        p.end();
     }
 }
 
-// Call this in your setup() after loadAdvancedMagCal
 void loadNorthOffset(float &nc) {
-    Preferences prefs;
-    if (prefs.begin("flight-inst", true)) {
-        nc = prefs.getFloat("nOffset", 0.0f);
-        prefs.end();
+    Preferences p;
+    nc = 0.0f;
+    if (p.begin("flight-inst", true)) {
+        if (p.isKey("nOffset")) nc = sanitizeFloat(p.getFloat("nOffset", 0.0f), 0.0f);
+        p.end();
     }
 }
 
-
-// --- EXISTING METHODS ---
 void loadAdvancedMagCal(float &ox, float &oy, float &oz, float &sx, float &sy, float &sz) {
-    Preferences prefs;
-    prefs.begin("flight-inst", true); // true = read-only
-    ox = prefs.getFloat("mox", 0.0f);
-    oy = prefs.getFloat("moy", 0.0f);
-    oz = prefs.getFloat("moz", 0.0f);
-    sx = prefs.getFloat("msx", 1.0f);
-    sy = prefs.getFloat("msy", 1.0f);
-    sz = prefs.getFloat("msz", 1.0f);
-    prefs.end();
+    Preferences p;
+    if (p.begin("flight-inst", true)) {
+        ox = sanitizeFloat(p.getFloat("mox", 0.0f), 0.0f);
+        oy = sanitizeFloat(p.getFloat("moy", 0.0f), 0.0f);
+        oz = sanitizeFloat(p.getFloat("moz", 0.0f), 0.0f);
+        sx = constrain(sanitizeFloat(p.getFloat("msx", 1.0f), 1.0f), 0.25f, 4.0f);
+        sy = constrain(sanitizeFloat(p.getFloat("msy", 1.0f), 1.0f), 0.25f, 4.0f);
+        sz = constrain(sanitizeFloat(p.getFloat("msz", 1.0f), 1.0f), 0.25f, 4.0f);
+        p.end();
+    } else {
+        ox = oy = oz = 0.0f;
+        sx = sy = sz = 1.0f;
+    }
 }
 
 void saveAdvancedMagCal(float ox, float oy, float oz, float sx, float sy, float sz) {
-    prefs.begin("flight-inst", false);
-    prefs.putFloat("mox", ox);
-    prefs.putFloat("moy", oy);
-    prefs.putFloat("moz", oz);
-    prefs.putFloat("msx", sx);
-    prefs.putFloat("msy", sy);
-    prefs.putFloat("msz", sz);
-    prefs.end();
+    Preferences p;
+    if (p.begin("flight-inst", false)) {
+        p.putFloat("mox", sanitizeFloat(ox, 0.0f));
+        p.putFloat("moy", sanitizeFloat(oy, 0.0f));
+        p.putFloat("moz", sanitizeFloat(oz, 0.0f));
+        p.putFloat("msx", constrain(sanitizeFloat(sx, 1.0f), 0.25f, 4.0f));
+        p.putFloat("msy", constrain(sanitizeFloat(sy, 1.0f), 0.25f, 4.0f));
+        p.putFloat("msz", constrain(sanitizeFloat(sz, 1.0f), 0.25f, 4.0f));
+        p.end();
+    }
 }
 
 void saveSettings(float zoom, float mag) {
-    prefs.begin("flight-inst", false); 
-    prefs.putFloat("zoom", zoom);
-    prefs.putFloat("mag", mag);
-    prefs.end();
-    Serial.println("General settings saved to NVS");
+    Preferences p;
+    if (p.begin("flight-inst", false)) {
+        p.putFloat("zoom", constrain(sanitizeFloat(zoom, 6.5f), 3.0f, 12.0f));
+        p.putFloat("mag", sanitizeFloat(mag, 0.0f));
+        p.end();
+        Serial.println("General settings saved to NVS");
+    }
 }
 
-void zeroMagSettings()
-{
-    prefs.begin("flight-inst", false); 
-    prefs.putFloat("mag", 0);
-    prefs.end();
-    Serial.println("zeroed Mag");
-
+void zeroMagSettings() {
+    Preferences p;
+    if (p.begin("flight-inst", false)) {
+        p.putFloat("mag", 0.0f);
+        p.end();
+        Serial.println("Zeroed Mag");
+    }
 }
 
 void loadSettings(float &zoom, float &mag, float &ox, float &oy, float &oz, float &sx, float &sy, float &sz) {
-    prefs.begin("flight-inst", true);
-    zoom = prefs.getFloat("zoom", 6.5f);
-    mag = prefs.getFloat("mag", 0.0f);
-    while (mag > 360) mag -= 360;
-    ox = prefs.getFloat("ox", 0.0f);
-    oy = prefs.getFloat("oy", 0.0f);
-    oz = prefs.getFloat("oz", 0.0f);
-    sx = prefs.getFloat("sx", 1.0f);
-    sy = prefs.getFloat("sy", 1.0f);
-    sz = prefs.getFloat("sz", 1.0f);
-    prefs.end();
+    zoom = 6.5f; mag = 0.0f;
+    ox = oy = oz = 0.0f;
+    sx = sy = sz = 1.0f;
+    Preferences p;
+    if (p.begin("flight-inst", true)) {
+        if (p.isKey("zoom")) zoom = constrain(sanitizeFloat(p.getFloat("zoom", 6.5f), 6.5f), 3.0f, 12.0f);
+        if (p.isKey("mag"))  mag  = sanitizeFloat(p.getFloat("mag", 0.0f), 0.0f);
+        while (mag > 180.0f) mag -= 360.0f;
+        while (mag < -180.0f) mag += 360.0f;
+        if (p.isKey("ox")) ox = sanitizeFloat(p.getFloat("ox", 0.0f), 0.0f);
+        if (p.isKey("oy")) oy = sanitizeFloat(p.getFloat("oy", 0.0f), 0.0f);
+        if (p.isKey("oz")) oz = sanitizeFloat(p.getFloat("oz", 0.0f), 0.0f);
+        if (p.isKey("sx")) sx = sanitizeFloat(p.getFloat("sx", 1.0f), 1.0f);
+        if (p.isKey("sy")) sy = sanitizeFloat(p.getFloat("sy", 1.0f), 1.0f);
+        if (p.isKey("sz")) sz = sanitizeFloat(p.getFloat("sz", 1.0f), 1.0f);
+        p.end();
+    }
 }
 
 void saveSimSetting(bool enabled) {
-    prefs.begin("flight-inst", false);
-    prefs.putBool("simMode", enabled);
-    prefs.end();
+    Preferences p;
+    if (p.begin("flight-inst", false)) {
+        p.putBool("simMode", enabled);
+        p.end();
+    }
 }
 
 bool loadSimSetting() {
-    prefs.begin("flight-inst", true);
-    bool val = prefs.getBool("simMode", false);
-    prefs.end();
+    Preferences p;
+    bool val = false;
+    if (p.begin("flight-inst", true)) {
+        val = p.getBool("simMode", false);
+        p.end();
+    }
     return val;
 }
 
-// --- UPDATED ACCEL & IMU LOGIC ---
-
-// Save Pitch, Roll, and Slip Offsets
-void saveAccelOffsets(float p, float r, float s) {
-    prefs.begin("flight-inst", false);
-    prefs.putFloat("apOff", p);
-    prefs.putFloat("arOff", r);
-    prefs.putFloat("asOff", s); // NEW: Slip Offset
-    prefs.end();
-    Serial.printf("NVS Saved -> P:%.2f R:%.2f S:%.3f\n", p, r, s);
+void saveAccelOffsets(float bx, float by, float bz) {
+    Preferences p;
+    if (p.begin("flight-inst", false)) {
+        p.putFloat("apOff", sanitizeFloat(bx, 0.0f));
+        p.putFloat("arOff", sanitizeFloat(by, 0.0f));
+        p.putFloat("asOff", sanitizeFloat(bz, 0.0f));
+        p.end();
+        Serial.printf("NVS Saved Accel Bias -> X:%.3f Y:%.3f Z:%.3f\n", bx, by, bz);
+    }
 }
 
-// Load Pitch, Roll, and Slip Offsets
-void loadAccelOffsets(float &p, float &r, float &s) {
-    prefs.begin("flight-inst", true);
-    p = prefs.getFloat("apOff", 0.0f);
-    r = prefs.getFloat("arOff", 0.0f);
-    s = prefs.getFloat("asOff", 0.0f); // NEW: Slip Offset
-    prefs.end();
+void loadAccelOffsets(float &bx, float &by, float &bz) {
+    Preferences p;
+    if (p.begin("flight-inst", true)) {
+        bx = sanitizeFloat(p.getFloat("apOff", 0.0f), 0.0f);
+        by = sanitizeFloat(p.getFloat("arOff", 0.0f), 0.0f);
+        bz = sanitizeFloat(p.getFloat("asOff", 0.0f), 0.0f);
+        p.end();
+    } else {
+        bx = by = bz = 0.0f;
+    }
 }
 
-// Gyro Bias (Essential for IMU slosh-prevention)
 void saveGyroBias(float gx, float gy, float gz) {
-    prefs.begin("flight-inst", false);
-    prefs.putFloat("gbx", gx);
-    prefs.putFloat("gby", gy);
-    prefs.putFloat("gbz", gz);
-    prefs.end();
+    Preferences p;
+    if (p.begin("flight-inst", false)) {
+        p.putFloat("gbx", sanitizeFloat(gx, 0.0f));
+        p.putFloat("gby", sanitizeFloat(gy, 0.0f));
+        p.putFloat("gbz", sanitizeFloat(gz, 0.0f));
+        p.end();
+    }
 }
 
 void loadGyroBias(float &gx, float &gy, float &gz) {
-    prefs.begin("flight-inst", true);
-    gx = prefs.getFloat("gbx", 0.0f);
-    gy = prefs.getFloat("gby", 0.0f);
-    gz = prefs.getFloat("gbz", 0.0f);
-    prefs.end();
+    Preferences p;
+    if (p.begin("flight-inst", true)) {
+        gx = sanitizeFloat(p.getFloat("gbx", 0.0f), 0.0f);
+        gy = sanitizeFloat(p.getFloat("gby", 0.0f), 0.0f);
+        gz = sanitizeFloat(p.getFloat("gbz", 0.0f), 0.0f);
+        p.end();
+    } else {
+        gx = gy = gz = 0.0f;
+    }
 }
 
-// --- REMAINING LOGIC ---
-
 void saveSimProfile(int profile) {
-    prefs.begin("flight-inst", false);
-    prefs.putInt("simProf", profile);
-    prefs.end();
+    Preferences p;
+    if (p.begin("flight-inst", false)) {
+        p.putInt("simProf", constrain(profile, 0, 3));
+        p.end();
+    }
 }
 
 int loadSimProfile() {
-    prefs.begin("flight-inst", true);
-    int val = prefs.getInt("simProf", 0); 
-    prefs.end();
+    Preferences p;
+    int val = 0;
+    if (p.begin("flight-inst", true)) {
+        val = constrain(p.getInt("simProf", 0), 0, 3);
+        p.end();
+    }
     return val;
 }
 
 void saveClockTimeout(int seconds) {
-    prefs.begin("flight-inst", false);
-    prefs.putInt("clkTout", seconds);
-    prefs.end();
+    Preferences p;
+    if (p.begin("flight-inst", false)) {
+        p.putInt("clkTout", seconds);
+        p.end();
+    }
 }
 
 int loadClockTimeout() {
-    prefs.begin("flight-inst", true);
-    int val = prefs.getInt("clkTout", 0); 
-    prefs.end();
+    Preferences p;
+    int val = 0;
+    if (p.begin("flight-inst", true)) {
+        val = p.getInt("clkTout", 0);
+        p.end();
+    }
     return val;
 }
 
 bool loadGPSDebug() {
-    prefs.begin("flight-inst", true);
-    bool val = prefs.getBool("gps_db", false); 
-    prefs.end();
+    Preferences p;
+    bool val = false;
+    if (p.begin("flight-inst", true)) {
+        val = p.getBool("gps_db", false);
+        p.end();
+    }
     return val;
 }
 
 void saveGPSDebug(bool state) {
-    prefs.begin("flight-inst", false);
-    prefs.putBool("gps_db", state);
-    prefs.end();
+    Preferences p;
+    if (p.begin("flight-inst", false)) {
+        p.putBool("gps_db", state);
+        p.end();
+    }
 }
 
-bool loadAHRSMode()
-{
-    prefs.begin("flight-inst", true);
-    bool val = prefs.getBool("AHRSmode", false); 
-    prefs.end();
-    Serial.println(val?"MAhony":"STD");
+bool loadAHRSMode() {
+    Preferences p;
+    bool val = false;
+    if (p.begin("flight-inst", true)) {
+        val = p.getBool("AHRSmode", false);
+        p.end();
+    }
     return val;
-
 }
 
-void saveAHRSMode(bool val)
-{
-    prefs.begin("flight-inst", false);
-    prefs.putBool("AHRSmode", val); 
-    prefs.end();
-
-
+void saveAHRSMode(bool val) {
+    Preferences p;
+    if (p.begin("flight-inst", false)) {
+        p.putBool("AHRSmode", val);
+        p.end();
+    }
 }
 
-// Example Persistence additions
 void saveMahonyGains(float kp, float ki) {
-    prefs.begin("flight-inst", false);
-    prefs.putFloat("kp", kp);
-    prefs.putFloat("ki", ki);
-    prefs.end();
+    Preferences p;
+    if (p.begin("flight-inst", false)) {
+        p.putFloat("kp", sanitizeFloat(kp, 1.0f));
+        p.putFloat("ki", sanitizeFloat(ki, 0.001f));
+        p.end();
+    }
 }
 
 void loadMahonyGains(float &kp, float &ki) {
-    prefs.begin("flight-inst", true);
-    kp = prefs.getFloat("kp", 1.0f);   // Default Kp = 1.0
-    ki = prefs.getFloat("ki", 0.001f); // Default Ki = 0.001
-    prefs.end();
+    Preferences p;
+    if (p.begin("flight-inst", true)) {
+        kp = sanitizeFloat(p.getFloat("kp", 1.0f), 1.0f);
+        ki = sanitizeFloat(p.getFloat("ki", 0.001f), 0.001f);
+        p.end();
+    } else {
+        kp = 1.0f;
+        ki = 0.001f;
+    }
 }
 
 int getStoredSerial() {
-    prefs.begin("dev_info", true);
-    int sn = prefs.getInt("serial", 0);
-    prefs.end();
+    Preferences p;
+    int sn = 0;
+    if (p.begin("dev_info", true)) {
+        sn = p.getInt("serial", 0);
+        p.end();
+    }
     return sn;
 }
 
 void saveStoredSerial(int sn) {
-    prefs.begin("dev_info", false);
-    if (!prefs.isKey("serial")) { // Write once check
-        prefs.putInt("serial", sn);
+    Preferences p;
+    if (p.begin("dev_info", false)) {
+        if (!p.isKey("serial")) { // Write once check
+            p.putInt("serial", sn);
+        }
+        p.end();
     }
-    prefs.end();
 }
 
-void saveAHRSDSettings(int scurrentAHRSMode, int skpIdx, int skiIdx){
-    prefs.begin("ahrs_conf", false);
-    prefs.putInt("ahrs", scurrentAHRSMode);
-   prefs.putInt("kpi", skpIdx);
-   prefs.putInt("kii", skiIdx);
-
-    prefs.end();
-
+void saveAHRSDSettings(int scurrentAHRSMode, int skpIdx, int skiIdx) {
+    Preferences p;
+    if (p.begin("ahrs_conf", false)) {
+        p.putInt("ahrs", constrain(scurrentAHRSMode, 0, 2));
+        p.putInt("kpi", constrain(skpIdx, 0, 4));
+        p.putInt("kii", constrain(skiIdx, 0, 4));
+        p.end();
+    }
 }
 
-void loadAHRSDSettings(int &scurrentAHRSMode, int &skpIdx, int &skiIdx){
-    prefs.begin("ahrs_conf", false);
-    scurrentAHRSMode=prefs.getInt("ahrs", 1);
-   skpIdx=prefs.getInt("kpi", 1);
-   skiIdx=prefs.getInt("kii", 1);
-
-    prefs.end();
-
+void loadAHRSDSettings(int &scurrentAHRSMode, int &skpIdx, int &skiIdx) {
+    Preferences p;
+    if (p.begin("ahrs_conf", true)) {
+        scurrentAHRSMode = constrain(p.getInt("ahrs", 1), 0, 2);
+        skpIdx = constrain(p.getInt("kpi", 1), 0, 4);
+        skiIdx = constrain(p.getInt("kii", 1), 0, 4);
+        p.end();
+    } else {
+        scurrentAHRSMode = 1;
+        skpIdx = 1;
+        skiIdx = 1;
+    }
 }
 
 void saveVibSettings(int level, int speedIdx) {
-    Preferences prefs;
-    if (prefs.begin("vib_conf", false)) {
-        prefs.putInt("lvl", level);
-        prefs.putInt("spd", speedIdx);
-        prefs.end();
+    Preferences p;
+    if (p.begin("vib_conf", false)) {
+        p.putInt("lvl", constrain(level, 0, 4));
+        p.putInt("spd", constrain(speedIdx, 0, 4));
+        p.end();
     }
 }
 
 void loadVibSettings(int &level, int &speedIdx) {
-    Preferences prefs;
-    if (prefs.begin("vib_conf", true)) {
-        level = prefs.getInt("lvl", 2); // Default to MED (Level 2)
-        speedIdx = prefs.getInt("spd", 2); // Default to 30 knots (Index 2 in [20, 25, 30, 35, 40])
-        prefs.end();
+    Preferences p;
+    if (p.begin("vib_conf", true)) {
+        level = constrain(p.getInt("lvl", 2), 0, 4);
+        speedIdx = constrain(p.getInt("spd", 2), 0, 4);
+        p.end();
     } else {
         level = 2;
         speedIdx = 2;
@@ -261,6 +316,7 @@ void loadVibSettings(int &level, int &speedIdx) {
 
 // --- GPS Location Persistence ---
 void saveLastGPSCoords(float lat, float lon) {
+    if (!isfinite(lat) || !isfinite(lon)) return;
     Preferences p;
     if (p.begin("flight-inst", false)) {
         p.putFloat("lastLat", lat);
@@ -275,10 +331,15 @@ bool loadLastGPSCoords(float &lat, float &lon) {
     Preferences p;
     if (p.begin("flight-inst", true)) {
         if (p.getBool("hasGpsFix", false) || (p.isKey("lastLat") && p.isKey("lastLon"))) {
-            lat = p.getFloat("lastLat", lat);
-            lon = p.getFloat("lastLon", lon);
+            float l1 = p.getFloat("lastLat", lat);
+            float l2 = p.getFloat("lastLon", lon);
             p.end();
-            return true;
+            if (isfinite(l1) && isfinite(l2) && (fabsf(l1) > 0.001f || fabsf(l2) > 0.001f)) {
+                lat = l1;
+                lon = l2;
+                return true;
+            }
+            return false;
         }
         p.end();
     }
@@ -294,4 +355,4 @@ void clearLastGPSCoords() {
         p.end();
         Serial.println(">> NVS: Cleared stored GPS baseline coordinates");
     }
-}
+}

@@ -113,14 +113,16 @@ void renderMap(const FlightData &data) {
             if (currX >= 0 && currX < TILE_COLS && currY >= 0 && currY < TILE_ROWS) {
                 char path[32];
                 sprintf(path, "/t/%d/%d.jpg", currX, currY);
-                File f = LittleFS.open(path, "r");
-                if (f) {
-                    cache[i].size = f.size();
-                    cache[i].data = (uint8_t*)malloc(cache[i].size);
-                    if (cache[i].data) {
-                        f.read(cache[i].data, cache[i].size);
+                if (LittleFS.exists(path)) {
+                    File f = LittleFS.open(path, "r");
+                    if (f) {
+                        cache[i].size = f.size();
+                        cache[i].data = (uint8_t*)malloc(cache[i].size);
+                        if (cache[i].data) {
+                            f.read(cache[i].data, cache[i].size);
+                        }
+                        f.close();
                     }
-                    f.close();
                 }
                 cache[i].x = currX;
                 cache[i].y = currY;

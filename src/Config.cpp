@@ -242,30 +242,49 @@ void setupMagCal() {
     tft.drawString("KEEP ROTATING...", 120, 80);
 
     float xmin = 32767, xmax = -32768, ymin = 32767, ymax = -32768, zmin = 32767, zmax = -32768;
+    int validSamples = 0;
     unsigned long startTime = millis();
     while (millis() - startTime < 30000) {
-        float rx, ry, rz;
-        getRawMag(rx, ry, rz); 
-        if (rx < xmin) xmin = rx; if (rx > xmax) xmax = rx;
-        if (ry < ymin) ymin = ry; if (ry > ymax) ymax = ry;
-        if (rz < zmin) zmin = rz; if (rz > zmax) zmax = rz;
+        float rx = 0, ry = 0, rz = 0;
+        if (getRawMag(rx, ry, rz) &&
+            fabsf(rx) < 32000.0f && fabsf(ry) < 32000.0f && fabsf(rz) < 32000.0f &&
+            (rx != 0.0f || ry != 0.0f || rz != 0.0f)) {
+            if (rx < xmin) xmin = rx; if (rx > xmax) xmax = rx;
+            if (ry < ymin) ymin = ry; if (ry > ymax) ymax = ry;
+            if (rz < zmin) zmin = rz; if (rz > zmax) zmax = rz;
+            validSamples++;
+        }
 
         int barWidth = map(millis() - startTime, 0, 30000, 0, 160);
         tft.startWrite();
         tft.drawRect(40, 140, 162, 22, 0xFFFF);
         tft.fillRect(41, 141, barWidth, 20, 0x07E0);
         tft.endWrite();
-        delay(50); 
+        delay(40);
     }
 
-    float ox = (xmax + xmin) / 2.0f;
-    float oy = (ymax + ymin) / 2.0f;
-    float oz = (zmax + zmin) / 2.0f;
-    
-    saveAdvancedMagCal(ox, oy, oz, 1.0f, 1.0f, 1.0f);
-    setMagOffsets(ox, oy, oz, 1.0f, 1.0f, 1.0f);
+    if (validSamples > 20 && xmax > xmin && ymax > ymin && zmax > zmin) {
+        float ox = (xmax + xmin) / 2.0f;
+        float oy = (ymax + ymin) / 2.0f;
+        float oz = (zmax + zmin) / 2.0f;
 
-    drawMenuUI("MAG SAVED", "OK", "");
+        // Soft-iron ellipsoid normalization with safe divide-by-zero & clamp guards
+        float dx = (xmax - xmin) / 2.0f;
+        float dy = (ymax - ymin) / 2.0f;
+        float dz = (zmax - zmin) / 2.0f;
+        float avgD = (dx + dy + dz) / 3.0f;
+        float sx = (dx > 10.0f) ? constrain(avgD / dx, 0.5f, 2.0f) : 1.0f;
+        float sy = (dy > 10.0f) ? constrain(avgD / dy, 0.5f, 2.0f) : 1.0f;
+        float sz = (dz > 10.0f) ? constrain(avgD / dz, 0.5f, 2.0f) : 1.0f;
+
+        saveAdvancedMagCal(ox, oy, oz, sx, sy, sz);
+        setMagOffsets(ox, oy, oz, sx, sy, sz);
+        Serial.printf("Mag Cal Saved (%d pts): Off(%.1f,%.1f,%.1f) Scale(%.2f,%.2f,%.2f)\n",
+                      validSamples, ox, oy, oz, sx, sy, sz);
+        drawMenuUI("MAG SAVED", "OK", "");
+    } else {
+        drawMenuUI("MAG FAILED", "OK", "");
+    }
     waitForRelease();
     while(getMenuTouch() == 0) delay(10);
     waitForRelease();
@@ -295,19 +314,24 @@ void setupAccelLevel() {
 
         int sel = getMenuTouch();
         if (sel == 2) { 
-            float pSum = 0, rSum = 0, sSum = 0;
             float xSum = 0, ySum = 0, zSum = 0;
-            for(int i=0; i<50; i++) {
-                float curP, curR, ax, ay, az;
-                getRawAccelAngles(curP, curR);
-                getRawAccel(ax, ay, az);
-                pSum += curP; rSum += curR; sSum += ay;
-                xSum+=ax; ySum+=ay; zSum+=az;
+            int valid = 0;
+            for (int i = 0; i < 60; i++) {
+                float ax, ay, az, gx, gy, gz;
+                if (readImuBurst(ax, ay, az, gx, gy, gz, false)) {
+                    xSum += ax; ySum += ay; zSum += az;
+                    valid++;
+                }
                 delay(5);
             }
-            saveAccelOffsets(xSum/50.0f, ySum/50.0f, (zSum/50.0f)-1.0f);
-            //saveAccelOffsets(pSum/50.0f, rSum/50.0f, sSum/50.0f);
-            //updateAccelOffsets(pSum/50.0f, rSum/50.0f); 
+            if (valid > 10) {
+                float bx = xSum / valid;
+                float by = ySum / valid;
+                float bz = (zSum / valid) - 1.0f;
+                saveAccelOffsets(bx, by, bz);
+                setAccelBiases(bx, by, bz);
+                resetAHRS();
+            }
             drawMenuUI("SAVED", "OK", "");
             waitForRelease();
             while(getMenuTouch() == 0) delay(10);

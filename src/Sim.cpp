@@ -1,8 +1,9 @@
 #include "Sim.h"
 #include "Persistence.h"
-#include "Config.h" // To ensure SimProfile enum is visible
+#include "Config.h"
 #include "Map.h"
 #include <Arduino.h>
+#include <math.h>
 
 struct ProfileStats {
     float maxThrust;
@@ -10,11 +11,13 @@ struct ProfileStats {
     float climbRateMult;
 };
 
-// Define the profiles locally or in the header
-static ProfileStats simProfiles[] = {
-    {15.0f, 0.001f, 1.0f},  // Cessna 172
-    {45.0f, 0.0005f, 2.5f}, // Boeing 737
-    {120.0f, 0.0002f, 8.0f} // F16
+// Matches Display.h SpeedBands profiles[4] and Config.cpp:
+// 0 = C-172, 1 = A-320, 2 = B-737, 3 = F-16
+static const ProfileStats simProfiles[4] = {
+    {15.0f,  0.0010f, 1.0f}, // 0: Cessna 172
+    {40.0f,  0.00055f, 2.2f}, // 1: Airbus A-320
+    {45.0f,  0.00050f, 2.5f}, // 2: Boeing 737
+    {120.0f, 0.00020f, 8.0f}  // 3: F-16
 };
 
 static float simPower = 0.8f;
@@ -22,16 +25,21 @@ static unsigned long lastSimMs = 0;
 
 void updateSimulation(FlightData &data, bool enabled) {
     unsigned long now = millis();
+    if (lastSimMs == 0) {
+        lastSimMs = now;
+        return;
+    }
     float dt = (now - lastSimMs) / 1000.0f;
     lastSimMs = now;
 
-    if (!enabled || dt <= 0 || dt > 1) return;
+    if (!enabled || dt <= 0.0f || dt > 1.0f) return;
 
-    int profileIdx = loadSimProfile(); 
-    ProfileStats p = simProfiles[profileIdx]; // Now 'p' is defined
+    FlightData snap = getFlightAttitude();
+    int profileIdx = constrain(snap.simProfile, 0, 3);
+    const ProfileStats &p = simProfiles[profileIdx];
 
-    // 1. POWER LOGIC
-    if (data.pitch < -5.0f) {
+    // 1. Power logic
+    if (snap.pitch < -5.0f) {
         simPower -= (0.8f / 5.0f) * dt;
         if (simPower < 0.2f) simPower = 0.2f;
     } else {
@@ -39,36 +47,29 @@ void updateSimulation(FlightData &data, bool enabled) {
         if (simPower > 0.8f) simPower = 0.8f;
     }
 
-    // 2. SPEED PHYSICS (using dt)
-    float thrust = simPower * p.maxThrust; 
-    float drag = (data.speed * data.speed) * p.dragCoeff;
-    float gravityEffect = sin(data.pitch * 0.01745f) * 20.0f;
+    // 2. Speed physics
+    float thrust = simPower * p.maxThrust;
+    float drag = (snap.speed * snap.speed) * p.dragCoeff;
+    float gravityEffect = sinf(snap.pitch * 0.0174533f) * 20.0f;
 
-    data.speed += (thrust - drag - gravityEffect) * dt;
-    if (data.speed < 0) data.speed = 0;
+    float newSpeed = snap.speed + (thrust - drag - gravityEffect) * dt;
+    if (newSpeed < 0.0f) newSpeed = 0.0f;
+    if (newSpeed > 999.0f) newSpeed = 999.0f;
 
-    // 3. ALTITUDE
-    float verticalSpeedFps = (data.speed * 1.68781f) * sin(data.pitch * 0.01745f) * p.climbRateMult;
-    data.alt += verticalSpeedFps * dt;
-    if (data.alt<0) data.alt=0;
-    if (data.alt>9999) data.alt=9999;
- }
+    // 3. Altitude & VSI (ft/min)
+    float verticalSpeedFps = (newSpeed * 1.68781f) * sinf(snap.pitch * 0.0174533f) * p.climbRateMult;
+    float newAlt = constrain(snap.alt + verticalSpeedFps * dt, 0.0f, 9999.0f);
+    float rawFpm = constrain(verticalSpeedFps * 60.0f, -6000.0f, 6000.0f);
+    float newVsi = (snap.filteredVSI * 0.80f) + (rawFpm * 0.20f);
+
+    updateSimFlightState(newSpeed, newAlt, newVsi);
+}
 
 void updateMapSim(FlightData &data, float dt) {
-    if (data.speed < 1.0f) return; // Don't move if we are stationary
-
-    // Adjust this to change how "fast" the map moves relative to speed
-    float pixelsPerKnotSecond = 0.2f; 
-    
-    // Convert heading to Radians (Standard math uses 0 rad at East, 
-    // but aviation uses 0 deg at North, so we adjust by subtracting 90 deg)
+    if (data.speed < 1.0f) return;
+    float pixelsPerKnotSecond = 0.2f;
     float angleRad = (data.heading - 90.0f) * 0.0174533f;
-
-    // Standard Trig
-    data.mapX += data.speed * pixelsPerKnotSecond * cos(angleRad) * dt;
-    data.mapY += data.speed * pixelsPerKnotSecond * sin(angleRad) * dt;
-
-    // Keep us on the map
-    data.mapX = constrain(data.mapX, 120, MAP_PIXEL_W - 120);
-    data.mapY = constrain(data.mapY, 120, MAP_PIXEL_H - 120);
+    float dx = data.speed * pixelsPerKnotSecond * cosf(angleRad) * dt;
+    float dy = data.speed * pixelsPerKnotSecond * sinf(angleRad) * dt;
+    updateMapOffset(dx, dy);
 }

@@ -17,7 +17,7 @@ static const float Ki = 0.001f; // integral gain (gyro bias correction)
 #define HMC_ADDR 0x1E
 #define slipFilter 0.2
 
-// Global GPS objects
+// Global GPS object
 extern TinyGPSPlus gps;
 
 #define MAX_BREADCRUMBS 500
@@ -33,49 +33,53 @@ extern MapTrailData mapTrail;
 
 struct FlightData
 {
-    float pitch;
-    float roll;
-    float slip;
-    float heading;
-    float alt;
-    float speed;
-    float track;
+    float pitch = 0.0f;
+    float roll = 0.0f;
+    float slip = 0.0f;
+    float heading = 0.0f;
+    float alt = 0.0f;
+    float speed = 0.0f;
+    float track = 0.0f;
     // Initializing to baseline location within map bounds (32.0N, 35.0E)
     float lat = 32.000000f;
     float lon = 35.000000f;
     bool gpsValid = false;
-    float lastAlt;
-    unsigned long lastVsiMs;
-    float filteredVSI;
-    float mapX = 1512.0f;
-    float mapY = 2937.0f;
-    bool simEnabled;
-    bool GPSdebug;
+    float lastAlt = 0.0f;
+    unsigned long lastVsiMs = 0;
+    float filteredVSI = 0.0f;
+    float mapX = 0.0f;
+    float mapY = 0.0f;
+    bool simEnabled = false;
+    bool GPSdebug = false;
     unsigned long lastBreadcrumbMs = 0;
-    float vbat;
-    float northCorrection;
-    int simProfile;
-    float normA;
-    bool displayAHRSsetup;
-    float centripetal_gf;
-    int sats;
+    float vbat = 4.0f;
+    float northCorrection = 0.0f;
+    int simProfile = 0;
+    float normA = 0.0f;
+    bool displayAHRSsetup = false;
+    float centripetal_gf = 0.0f;
+    int sats = 0;
 };
 
 struct SensorState
 {
-    // Raw Data
-    float accX, accY, accZ;
-    float gyroX, gyroY, gyroZ;
-    float magX, magY, magZ;
+    // Raw Data (body frame: X=Forward, Y=Right/Lateral, Z=Down/Vertical)
+    float accX = 0.0f, accY = 0.0f, accZ = 1.0f;
+    float gyroX = 0.0f, gyroY = 0.0f, gyroZ = 0.0f;
+    float magX = 0.0f, magY = 0.0f, magZ = 0.0f;
 
     // Touch
-    uint16_t touchX, touchY;
-    bool touched;
+    uint16_t touchX = 0, touchY = 0;
+    bool touched = false;
 
-    // Timestamps for DT calculation
-    uint32_t lastIMUUpdate;
-    uint32_t lastTouchUpdate;
-    uint32_t lastGPSUpdate;
+    // Timestamps & Health Telemetry
+    uint32_t lastIMUUpdate = 0;
+    uint32_t lastTouchUpdate = 0;
+    uint32_t lastGPSUpdate = 0;
+    uint32_t imuErrorCount = 0;
+    uint32_t magErrorCount = 0;
+    bool imuHealthy = false;
+    bool magHealthy = false;
 };
 
 extern SensorState currentHardware;
@@ -93,31 +97,43 @@ extern MagType detectedMag;
 extern uint8_t magAddr;
 
 // HP5883 / QMC Clones use these
-#define HP_ADDR 0x2C
+#define HP_ADDR  0x2C
 #define QMC_ADDR 0x0D
 #define HMC_ADDR 0x1E
 
-// --- Thread-Safe State Accessors ---
+// --- Thread-Safe Non-Clobbering State Accessors ---
 void initStateMutex();
 void setFlightAttitude(const FlightData &data);
 FlightData getFlightAttitude();
+void updateAttitudeState(float pitch, float roll, float slip, float heading, float normA, float centripetalGf);
+void updateGpsState(float lat, float lon, float alt, float speed, float track, float vsi, bool gpsValid, int sats, bool overrideAttitude = false, float mockPitch = 0.0f, float mockRoll = 0.0f, float mockHeading = 0.0f);
+void updateSimFlightState(float speed, float alt, float vsi);
+void updateBatteryVoltage(float vbat);
+void updateMapOffset(float dx, float dy, bool resetToZero = false, bool decay = false);
+void setBaselineCoordsIfNoFix(float lat, float lon);
 void setSensorState(const SensorState &state);
 SensorState getSensorState();
 
+// --- GPS & VSI ---
 void syncClockWithGPS();
 void debugRawGPS();
 void initGPS();
 void updateGPS(FlightData &data);
 void updateGroundTrack(FlightData &data);
+void updateVSI(FlightData &data);
+uint32_t getActiveGpsBaud();
+float getLastGpsHdop();
 
+// --- IMU, Magnetometer, Touch & AHRS ---
 void initSensors();
-void updateAHRS(FlightData &data, float magOffset, float filter);
+bool readImuBurst(float &ax, float &ay, float &az, float &gx, float &gy, float &gz, bool calibrate = true);
 bool getCapTouch(uint16_t *x, uint16_t *y);
-void getRawMag(float &x, float &y, float &z);
+bool getRawMag(float &x, float &y, float &z);
 void getRawAccel(float &x, float &y, float &z);
 void getRawAccelAngles(float &p, float &r);
 void getCompensatedAngles(float &p, float &r);
 void setMagOffsets(float ox, float oy, float oz, float sx, float sy, float sz);
+void setAccelBiases(float bx, float by, float bz);
 bool isMoving();
 void updateAccelOffsets(float p, float r);
 void getRawGyro(float &gx, float &gy, float &gz, bool calibrate = false);
@@ -126,14 +142,11 @@ void updateAHRSstd(FlightData &data, const SensorState &hw, float magOffset, flo
 void updateAHRSMahony(FlightData &data, const SensorState &hw, float magOffset);
 void updateAHRSMahony_ADA(FlightData &data, const SensorState &hw, float magOffset);
 void resetAHRS();
-void updateVSI(FlightData &data);
 
 void writeReg(uint8_t deviceAddr, uint8_t reg, uint8_t value);
 int16_t readMag16(uint8_t reg);
 
 extern int mgx, mgy, mgz;
-extern float MAHONY_KP;
-extern float MAHONY_KI;
 
 // Vibration Filter Parameters
 extern int vibFilterLevel; // 0=OFF, 1=LOW, 2=MED, 3=HIGH, 4=ULTRA
