@@ -1,0 +1,488 @@
+#include "Sensors.h"
+#include "Persistence.h" // Added to access loadAccelOffsets
+#include <Wire.h>
+#include <SoftwareSerial.h>
+#include "Map.h"  // <--- Add this to fix the "not declared in this scope" error
+#include "Hardware.h" // Essential for the BOARD_ defines
+
+
+TinyGPSPlus gps;
+// Replace HardwareSerial with SoftwareSerial
+HardwareSerial ss(1); // Use UART 1
+
+int mgx,mgy,mgz;
+// Gyro Bias Variables (To be used for stationary calibration)
+static float gyroBiasX = 0.0f, gyroBiasY = 0.0f, gyroBiasZ = 0.0f;
+
+#define TOUCH_I2C_ADD 0x15
+static float magOffX = 0, magOffY = 0, magOffZ = 0;
+static uint8_t sensorAddr = 0x68;
+static float magScaleX = 1.0, magScaleY = 1.0, magScaleZ = 1.0;
+
+static float pitchOffset = 0.0f;
+static float rollOffset = 0.0f;
+static float slipOffset = 0.0f; // Stores the "zero" position of the ball
+
+// QMI8658C Registers (S3 specific)
+#define QMI_ADDR          0x6B
+#define QMI_WHO_AM_I      0x00
+#define QMI_CTRL1         0x02 // Serial Interface & Gyro/Accel Enable
+#define QMI_CTRL7         0x08 // Engine Control
+
+void initGPS() {
+   // delay(10000);
+    // SoftwareSerial: baud, config, rxPin, txPin
+    ss.begin(9600, SERIAL_8N1, GPS_RX, GPS_TX);
+    if (!ss) {
+        Serial.println("Serial 1  initialization failed!");
+    }
+    // Enable RMC (contains speed)
+    ss.println("$PUBX,40,RMC,0,1,0,0*47"); 
+    // Enable GGA (contains position/alt)
+    ss.println("$PUBX,40,GGA,0,1,0,0*5A");
+}
+
+void updateGPS(FlightData &data) {
+    while (ss.available() > 0) {
+        gps.encode(ss.read());
+    }
+
+    // A fix is only "Valid" if it's recent (less than 2 seconds old)
+    if (gps.location.isValid() && gps.location.age() < 10000) {
+        data.speed = gps.speed.knots();
+        data.alt = gps.altitude.feet();
+        data.lat = gps.location.lat(); // <--- Update Latitude
+        data.lon = gps.location.lng(); // <--- Update Longitude
+        data.gpsValid = true;
+
+
+        // --- BREADCRUMB RECORDER ---
+        if (millis() - data.lastBreadcrumbMs > 5000) {
+            // Translate current GPS to World Pixels using your map bounds
+            float lonPct = (data.lon - MAP_LON_MIN) / (MAP_LON_MAX - MAP_LON_MIN);
+            float latPct = (MAP_LAT_MAX - data.lat) / (MAP_LAT_MAX - MAP_LAT_MIN);
+
+            data.trailX[data.trailPtr] = (int16_t)(lonPct * MAP_PIXEL_W);
+            data.trailY[data.trailPtr] = (int16_t)(latPct * MAP_PIXEL_H);
+
+            data.trailPtr = (data.trailPtr + 1) % MAX_BREADCRUMBS;
+            if (data.trailCount < MAX_BREADCRUMBS) data.trailCount++;
+            
+            data.lastBreadcrumbMs = millis();
+        }
+
+    } else {
+        data.gpsValid = false;
+    }
+
+    if (gps.time.isUpdated()) {
+        syncClockWithGPS();
+    }
+}
+
+// Raw Debug Function for GPIO20
+void debugRawGPS() {
+    if (ss.available()) {
+        while (ss.available()) {
+            Serial.print((char)ss.read());
+        }
+    }
+}
+
+void syncClockWithGPS() {
+ if (gps.time.isUpdated() && gps.date.isValid()) {
+        // 1. Log to terminal as you currently do
+        //Serial.printf("GPS Time: %02d:%02d:%02d\n", gps.time.hour(), gps.time.minute(), gps.time.second());
+
+        // 2. Sync the ESP32 Internal Clock
+        struct tm t;
+        t.tm_year = gps.date.year() - 1900;
+        t.tm_mon  = gps.date.month() - 1;
+        t.tm_mday = gps.date.day();
+        t.tm_hour = gps.time.hour();
+        t.tm_min  = gps.time.minute();
+        t.tm_sec  = gps.time.second();
+        
+        time_t timeSinceEpoch = mktime(&t);
+        
+        // Only sync if mktime succeeded
+        if (timeSinceEpoch != (time_t)-1) {
+            struct timeval tv = { .tv_sec = timeSinceEpoch, .tv_usec = 0 };
+            settimeofday(&tv, NULL);
+        }
+    }
+}
+
+
+
+void initSensors() {
+ #if defined(BOARD_C3_ROUND)
+    // --- ORIGINAL C3 LOGIC ---
+    Wire.beginTransmission(0x68);
+    if (Wire.endTransmission() == 0) {
+        // Initialize IMU
+        Wire.beginTransmission(0x68); Wire.write(0x7F); Wire.write(0x00); Wire.endTransmission(); 
+        Wire.beginTransmission(0x68); Wire.write(0x06); Wire.write(0x01); Wire.endTransmission(); 
+        Wire.beginTransmission(0x68); Wire.write(0x0F); Wire.write(0x02); Wire.endTransmission(); 
+        delay(10);
+        // Initialize Mag
+        Wire.beginTransmission(0x0C); Wire.write(0x31); Wire.write(0x08); Wire.endTransmission();
+        
+        // Load the leveling calibration from Preferences
+       
+    }
+    #elif defined(BOARD_S3_TOUCH_128)
+    // --- NEW S3 LOGIC (QMI8658C) ---
+    // 1. Check if sensor is present
+    Wire.beginTransmission(QMI_ADDR);
+    if (Wire.endTransmission() == 0) {
+        // 2. Enable Accelerometer and Gyroscope (CTRL7)
+        Wire.beginTransmission(QMI_ADDR);
+        Wire.write(QMI_CTRL7);
+        Wire.write(0x03); // Enable both Accel and Gyro
+        Wire.endTransmission();
+
+        // 3. Set Accel scale to +/- 2G (CTRL1)
+        Wire.beginTransmission(QMI_ADDR);
+        Wire.write(QMI_CTRL1);
+        Wire.write(0x40); // 2G scale, 1kHz ODR
+        Wire.endTransmission();
+        
+        Serial.println("QMI8658C (S3) Initialized successfully");
+        
+    }
+// Initialize the second I2C bus on pins 15 and 16
+    Wire1.begin(MAG_SDA, MAG_SCL, 50000); 
+
+    // Set to Continuous Measurement Mode
+    Wire1.beginTransmission(HMC_ADDR);
+    Wire1.write(0x02); // Select Mode register
+    Wire1.write(0x00); // Continuous measurement
+    if (Wire1.endTransmission() != 0) {
+        Serial.println("HMC5883L not found on GPIO 15/16");
+    } else {
+        Serial.println("HMC5883L Initialized on Wire1");
+    }
+
+
+#endif
+    // Both boards load offsets the same way
+    float j;
+    loadAccelOffsets(pitchOffset, rollOffset,j);
+
+}
+
+// NEW: Helper to get raw G-forces
+void getRawAccel(float &x, float &y, float &z) {
+#if defined(BOARD_C3_ROUND)
+    // --- ORIGINAL C3 I2C READ (0x68) ---
+    Wire.beginTransmission(0x68); 
+    Wire.write(0x2D); 
+    if (Wire.endTransmission(false) != 0) return;
+    Wire.requestFrom(0x68, 6);
+    if (Wire.available() >= 6) {
+        int16_t rawX = (Wire.read() << 8) | Wire.read();
+        int16_t rawY = (Wire.read() << 8) | Wire.read();
+        int16_t rawZ = (Wire.read() << 8) | Wire.read();
+        x = rawX / 16384.0f;
+        y = rawY / 16384.0f;
+        z = rawZ / 16384.0f;
+    }
+#elif defined(BOARD_S3_TOUCH_128)
+    Wire.beginTransmission(QMI_ADDR);
+    Wire.write(0x35); 
+    if (Wire.endTransmission(false) != 0) return;
+    
+    Wire.requestFrom(QMI_ADDR, 6);
+    if (Wire.available() >= 6) {
+        // Raw readings from the chip
+        int16_t rawX = Wire.read() | (Wire.read() << 8);
+        int16_t rawY = Wire.read() | (Wire.read() << 8);
+        int16_t rawZ = Wire.read() | (Wire.read() << 8);
+        
+        float realX = rawX / 16384.0f;
+        float realY = rawY / 16384.0f;
+        float realZ = rawZ / 16384.0f;
+
+        // --- AXIS REMAPPING FOR PERPENDICULAR MOUNT ---
+        // Your X is Down -> Map to -Z
+        // Your Y is Left -> Map to -Y (for right-hand coordinate system)
+        // Your Z is Away -> Map to X (Forward)
+        
+        x = -realZ;   // Forward axis
+        y = -realY;  // Lateral axis
+        z = -realX;  // Vertical axis
+    }
+    #endif
+}
+
+
+// NEW: Logic for Auto-Clock movement detection
+static float lastMag = 1.0f;
+bool isMoving() {
+    float ax, ay, az;
+    //getRawAccel(ax, ay, az);
+    
+    // Total G-force magnitude
+    float currentMag = sqrt(ax * ax + ay * ay + az * az);
+    float delta = abs(currentMag - lastMag);
+    lastMag = currentMag;
+
+    uint16_t tx, ty;
+    bool touched = getCapTouch(&tx, &ty);
+
+    // Movement threshold (0.05G) or screen touch
+    return (delta > 0.05f || touched);
+}
+
+static unsigned long lastMicros = 0;
+
+void updateAHRS(FlightData &data, float magOffset, float filter) {
+    // 1. ACCELEROMETER (Pitch & Roll)
+    // Now using the compensated logic which includes the Leveling calibration
+    float targetPitch, targetRoll;
+    getCompensatedAngles(targetPitch, targetRoll);
+
+    // Apply Low Pass Filter to the calibrated angles
+    data.pitch = (targetPitch * filter) + (data.pitch * (1.0f - filter));
+    data.roll  = (targetRoll  * filter) + (data.roll  * (1.0f - filter));
+    
+    // Slip indicator (Lateral G-force) - still use raw AY for this
+    float ax, ay, az;
+    getRawAccel(ax, ay, az);
+    float correctedAy = ay - slipOffset;
+
+    data.slip = (-ay * slipFilter) + (data.slip * (1.0f - slipFilter));
+
+    // 2. MAGNETOMETER (Tilt-Compensated Heading)
+    #if defined(BOARD_C3_ROUND)
+    Wire.beginTransmission(0x0C); Wire.write(0x11); Wire.endTransmission(false);
+    Wire.requestFrom(0x0C, 8);
+    if (Wire.available() >= 6) {
+        float rawX = ((float)(int16_t)(Wire.read() | (Wire.read() << 8)) - magOffX) * magScaleX;
+        float rawY = ((float)(int16_t)(Wire.read() | (Wire.read() << 8)) - magOffY) * magScaleY;
+        float rawZ = ((float)(int16_t)(Wire.read() | (Wire.read() << 8)) - magOffZ) * magScaleZ;
+        Wire.read(); // ST2 dummy read
+
+        float rR = data.roll  * 0.0174533f;
+        float rP = data.pitch * 0.0174533f;
+
+        float Xh = rawX * cos(rP) + rawY * sin(rR) * sin(rP) + rawZ * cos(rR) * sin(rP);
+        float Yh = rawY * cos(rR) - rawZ * sin(rR);
+
+        float h = atan2(-Yh, Xh) * 57.29578f + magOffset;
+
+        if (h < 0) h += 360; 
+        if (h >= 360) h -= 360;
+
+        if (data.heading < 0) {
+            data.heading = h; 
+        } else {
+            float diff = h - data.heading;
+            if (diff > 180) diff -= 360; 
+            else if (diff < -180) diff += 360;
+            data.heading += diff * filter;
+            if (data.heading < 0) data.heading += 360; 
+            else if (data.heading >= 360) data.heading -= 360;
+        }
+    }
+    #elif defined(BOARD_S3_TOUCH_128)
+ float rx, ry, rz;
+    getRawMag(rx, ry, rz);
+
+    // 1. Apply Calibration
+    float rawX = (rx - magOffX) * magScaleX;
+    float rawY = (ry - magOffY) * magScaleY;
+    float rawZ = (rz - magOffZ) * magScaleZ;
+
+    // 2. Trigonometry (In Radians)
+    // Ensure data.roll and data.pitch are correct (Nose UP = Positive Pitch, Bank RIGHT = Positive Roll)
+    float rR = data.roll  * 0.0174533f;
+    float rP = data.pitch * 0.0174533f;
+
+    // 3. Tilt Compensation (Standard Equation)
+    // Note: If heading spins when pitching, swap sin(rP) signs
+    float Xh = rawX * cos(rP) + rawZ * sin(rP);
+    float Yh = rawX * sin(rR) * sin(rP) + rawY * cos(rR) - rawZ * sin(rR) * cos(rP);
+
+    // 4. Calculate Heading
+    float h = atan2(-Yh, Xh) * 57.29578f + magOffset;
+
+    // 5. Normalize
+    if (h < 0) h += 360;
+    if (h >= 360) h -= 360;
+    Serial.println(h);
+        // Smoothing filter
+        if (data.heading < 0) {
+            data.heading = h; 
+        } else {
+            float diff = h - data.heading;
+            if (diff > 180) diff -= 360; 
+            else if (diff < -180) diff += 360;
+            data.heading += diff * filter;
+            
+            if (data.heading < 0) data.heading += 360; 
+            else if (data.heading >= 360) data.heading -= 360;
+        }
+     /*else if (data.gpsValid && data.speed > 2.0f) {
+        // Fallback to GPS if I2C fails or sensor disconnected
+        float h = gps.course.deg();
+        float diff = h - data.heading;
+        if (diff > 180) diff -= 360; 
+        else if (diff < -180) diff += 360;
+        data.heading += diff * filter;
+    }*/
+    #endif
+    
+}
+
+
+bool getCapTouch(uint16_t *x, uint16_t *y) {
+    Wire.beginTransmission(TOUCH_I2C_ADD);
+    Wire.write(0x02); // Number of touch points
+    if (Wire.endTransmission() != 0) return false;
+    
+    Wire.requestFrom(TOUCH_I2C_ADD, 5);
+    if (Wire.available() < 5) return false;
+    
+    uint8_t touchPoints = Wire.read();
+    if (touchPoints == 0 || touchPoints > 1) return false; // Ignore ghost/multi-touch
+
+    uint8_t xH = Wire.read() & 0x0F;
+    uint8_t xL = Wire.read();
+    uint8_t yH = Wire.read() & 0x0F;
+    uint8_t yL = Wire.read();
+    
+    // Validate coordinates are within the 240x240 circle
+    uint16_t rawX = (xH << 8) | xL;
+    uint16_t rawY = (yH << 8) | yL;
+    
+    if (rawX > 240 || rawY > 240) return false; 
+
+    *x = rawX;
+    *y = rawY;
+    return true;
+}
+
+
+void getRawMag(float &x, float &y, float &z) {
+    #if defined(BOARD_C3_ROUND)
+    Wire.beginTransmission(0x0C); Wire.write(0x11); Wire.endTransmission(false);
+    Wire.requestFrom(0x0C, 8);
+    if (Wire.available() >= 6) {
+        x = (float)(int16_t)(Wire.read() | (Wire.read() << 8));
+        y = (float)(int16_t)(Wire.read() | (Wire.read() << 8));
+        z = (float)(int16_t)(Wire.read() | (Wire.read() << 8));
+    }
+ #elif defined(BOARD_S3_TOUCH_128)
+    Wire1.beginTransmission(HMC_ADDR);
+    Wire1.write(0x03); 
+    if (Wire1.endTransmission(false) != 0) return;
+
+    Wire1.requestFrom(HMC_ADDR, 6);
+    if (Wire1.available() >= 6) {
+        // HMC5883L sequence is ALWAYS X_MSB, X_LSB, Z_MSB, Z_LSB, Y_MSB, Y_LSB
+        int16_t rawXi = (Wire1.read() << 8) | Wire1.read();
+        int16_t rawZi = (Wire1.read() << 8) | Wire1.read();
+        int16_t rawYi = (Wire1.read() << 8) | Wire1.read();
+
+        // --- NEW ORIENTATION MAPPING ---
+        // Physical Y is FWD -> Map to Engine X
+        x = (float)rawYi; 
+        
+        // Physical X is RIGHT -> Map to Engine Y
+        y = (float)rawXi; 
+        
+        // Physical Z is UP -> Invert to Down for NED standard
+        z = -(float)rawZi; 
+    }
+    #endif
+
+}
+
+
+void setMagOffsets(float ox, float oy, float oz, float sx, float sy, float sz) {
+    magOffX = ox;
+    magOffY = oy;
+    magOffZ = oz;
+    magScaleX = sx;
+    magScaleY = sy;
+    magScaleZ = sz;
+    Serial.printf("CAL LOADED: Off[%.1f, %.1f, %.1f] Scale[%.2f, %.2f, %.2f]\n", ox, oy, oz, sx, sy, sz);
+}
+
+void getRawAccelAngles2(float &p, float &r) {
+    float ax, ay, az;
+    //Serial.println("****");
+    getRawAccel(ax, ay, az); // Get raw G-force
+    
+    // Standard Pitch and Roll math
+    p = atan2(-ax, sqrt(ay * ay + az * az)) * 57.29578f;
+    r = atan2(ay, az) * 57.29578f;
+}
+
+void getCompensatedAngles(float &p, float &r) {
+    float rawP, rawR;
+    getRawAccelAngles2(rawP, rawR);
+    
+    // Apply the saved offsets
+    p = rawP - pitchOffset;
+    r = rawR - rollOffset;
+    //Serial.printf("Raw P: %2.2f  Comp P: %2.2f \n",rawP,p );
+}
+
+void updateAccelOffsets(float p, float r) {
+    pitchOffset = p;
+    rollOffset = r;
+    
+    // Capture the current lateral G-force as the new "Zero"
+    float ax, ay, az;
+    getRawAccel(ax, ay, az);
+    slipOffset = ay; 
+    
+    Serial.printf("Offsets Saved - P:%.2f R:%.2f SlipG:%.3f\n", p, r, slipOffset);
+}
+
+void getRawGyro(float &gx, float &gy, float &gz) {
+#if defined(BOARD_S3_TOUCH_128)
+    Wire.beginTransmission(QMI_ADDR);
+    Wire.write(0x3B); // Gyroscope data start register
+    Wire.endTransmission(false);
+    Wire.requestFrom(QMI_ADDR, 6);
+    if (Wire.available() >= 6) {
+        int16_t rgx = Wire.read() | (Wire.read() << 8);
+        int16_t rgy = Wire.read() | (Wire.read() << 8);
+        int16_t rgz = Wire.read() | (Wire.read() << 8);
+        
+        // Convert to Degrees per Second (at 512 dps scale)
+        gx = rgx / 64.0f; 
+        gy = rgy / 64.0f;
+        gz = rgz / 64.0f;
+    }
+#endif
+}
+
+void calibrateGyro() {
+    float sumX = 0, sumY = 0, sumZ = 0;
+    const int samples = 100;
+
+    Serial.println("Calibrating Gyro... Keep device STILL");
+
+    for (int i = 0; i < samples; i++) {
+        float gx, gy, gz;
+        getRawGyro(gx, gy, gz);
+        sumX += gx;
+        sumY += gy;
+        sumZ += gz;
+        delay(10); // Small delay between samples
+    }
+
+    gyroBiasX = sumX / samples;
+    gyroBiasY = sumY / samples;
+    gyroBiasZ = sumZ / samples;
+
+    // Save to NVS so we don't have to do this every flight
+    saveGyroBias(gyroBiasX, gyroBiasY, gyroBiasZ);
+
+    Serial.printf("Gyro Bias Saved: X:%.3f Y:%.3f Z:%.3f\n", gyroBiasX, gyroBiasY, gyroBiasZ);
+}

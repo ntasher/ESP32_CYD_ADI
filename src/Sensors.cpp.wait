@@ -1,0 +1,757 @@
+#include "Sensors.h"
+#include "Persistence.h"
+#include <Wire.h>
+#include <SoftwareSerial.h>
+#include "Map.h"
+#include "Hardware.h"
+
+TinyGPSPlus gps;
+HardwareSerial ss(1); 
+SemaphoreHandle_t i2cMutex = NULL;
+
+// Global Sensor Variables
+int mgx, mgy, mgz;
+#define TOUCH_I2C_ADD 0x15
+
+static float magOffX = 0, magOffY = 0, magOffZ = 0;
+static float magScaleX = 1.0, magScaleY = 1.0, magScaleZ = 1.0;
+
+static float pitchOffset = 0.0f;
+static float rollOffset = 0.0f;
+static float slipOffset = 0.0f; 
+
+// Gyro Bias Variables (To be used for stationary calibration)
+static float gyroBiasX = 0.0f, gyroBiasY = 0.0f, gyroBiasZ = 0.0f;
+
+// QMI8658C Registers
+#define QMI_ADDR          0x6B
+#define QMI_CTRL1         0x02 
+#define QMI_CTRL7         0x08 
+
+
+static inline float invSqrt(float x) {
+    return 1.0f / sqrtf(x);
+}
+
+
+// --- GPS LOGIC ---
+
+void initGPS() {
+    ss.begin(9600, SERIAL_8N1, GPS_RX, GPS_TX);
+    ss.println("$PUBX,40,RMC,0,1,0,0*47"); 
+    ss.println("$PUBX,40,GGA,0,1,0,0*5A");
+}
+
+void updateGPS(FlightData &data) {
+    while (ss.available() > 0) {
+        gps.encode(ss.read());
+    }
+
+    if (gps.location.isValid() && gps.location.age() < 10000) {
+        data.speed = gps.speed.knots();
+        data.alt = gps.altitude.feet();
+        data.lat = gps.location.lat();
+        data.lon = gps.location.lng();
+        data.gpsValid = true;
+
+        if (millis() - data.lastBreadcrumbMs > 5000) {
+            float lonPct = (data.lon - MAP_LON_MIN) / (MAP_LON_MAX - MAP_LON_MIN);
+            float latPct = (MAP_LAT_MAX - data.lat) / (MAP_LAT_MAX - MAP_LAT_MIN);
+            data.trailX[data.trailPtr] = (int16_t)(lonPct * MAP_PIXEL_W);
+            data.trailY[data.trailPtr] = (int16_t)(latPct * MAP_PIXEL_H);
+            data.trailPtr = (data.trailPtr + 1) % MAX_BREADCRUMBS;
+            if (data.trailCount < MAX_BREADCRUMBS) data.trailCount++;
+            data.lastBreadcrumbMs = millis();
+        }
+    } else {
+        data.gpsValid = false;
+    }
+
+    if (gps.time.isUpdated()) syncClockWithGPS();
+}
+
+void syncClockWithGPS() {
+    if (gps.time.isUpdated() && gps.date.isValid()) {
+        struct tm t;
+        t.tm_year = gps.date.year() - 1900;
+        t.tm_mon  = gps.date.month() - 1;
+        t.tm_mday = gps.date.day();
+        t.tm_hour = gps.time.hour();
+        t.tm_min  = gps.time.minute();
+        t.tm_sec  = gps.time.second();
+        time_t timeSinceEpoch = mktime(&t);
+        if (timeSinceEpoch != (time_t)-1) {
+            struct timeval tv = { .tv_sec = timeSinceEpoch, .tv_usec = 0 };
+            settimeofday(&tv, NULL);
+        }
+    }
+}
+
+// --- SENSOR CORE LOGIC ---
+// Helper to avoid redundant code
+void writeReg(uint8_t reg, uint8_t val) {
+    Wire.beginTransmission(QMI_ADDR);
+    Wire.write(reg);
+    Wire.write(val);
+    byte error = Wire.endTransmission();
+    
+    if (error != 0) {
+        Serial.printf("I2C Error %d at Reg 0x%02X - Resetting...\n", error, reg);
+        Wire.endTransmission(true); // Force release of the bus
+        delay(1); 
+    }
+
+
+}
+
+
+uint8_t readReg(uint8_t reg) {
+    Wire.beginTransmission(QMI_ADDR);
+    Wire.write(reg);
+    
+    // Check if the sensor actually acknowledged the address
+    if (Wire.endTransmission(false) != 0) {
+        // Serial.printf("Read Error: No ACK at Reg 0x%02X\n", reg);
+        return 0xFF; // Return 0xFF to indicate a bus failure
+    }
+
+    Wire.requestFrom(QMI_ADDR, (uint8_t)1);
+    if (Wire.available()) {
+        return Wire.read();
+    }
+    
+    return 0xFF; 
+}
+
+void initSensors() {
+ #if defined(BOARD_C3_ROUND)
+    // --- ORIGINAL C3 LOGIC ---
+    Wire.beginTransmission(0x68);
+    if (Wire.endTransmission() == 0) {
+        // Initialize IMU
+        Wire.beginTransmission(0x68); Wire.write(0x7F); Wire.write(0x00); Wire.endTransmission(); 
+        Wire.beginTransmission(0x68); Wire.write(0x06); Wire.write(0x01); Wire.endTransmission(); 
+        Wire.beginTransmission(0x68); Wire.write(0x0F); Wire.write(0x02); Wire.endTransmission(); 
+        delay(10);
+        // Initialize Mag
+        Wire.beginTransmission(0x0C); Wire.write(0x31); Wire.write(0x08); Wire.endTransmission();
+        
+        // Load the leveling calibration from Preferences
+       
+    }
+    #elif defined(BOARD_S3_TOUCH_128)
+
+    Serial.println("Starting Deep I2C Recovery...");
+    
+    // 1. KILL THE STUCK LOCK
+    Wire.end(); // De-allocates I2C and releases software locks
+    delay(10);
+
+    // 2. HARDWARE BIT-BANG (Clear the physical line)
+    pinMode(4, OUTPUT);
+    pinMode(5, OUTPUT);
+    for (int i = 0; i < 10; i++) {
+        digitalWrite(5, LOW);  delayMicroseconds(10);
+        digitalWrite(5, HIGH); delayMicroseconds(10);
+    }
+    // Manual STOP signal
+    digitalWrite(4, LOW);  delayMicroseconds(10);
+    digitalWrite(5, HIGH); delayMicroseconds(10);
+    digitalWrite(4, HIGH); delayMicroseconds(10);
+
+    // 3. RESTART WIRE FRESH
+    // As per your requirement: Wire.begin(4, 5)
+    if (!Wire.begin(4, 5, 100000)) {
+        Serial.println("Wire.begin failed to re-init!");
+    }
+    
+    // Now you can proceed with your writeReg(0x60, 0xB0) etc.
+    
+    // Create the mutex if it doesn't exist
+    if (i2cMutex == NULL) {
+        i2cMutex = xSemaphoreCreateMutex();
+    }
+
+ // 1. Force a Soft Reset
+  Serial.println("Starting I2C Recovery...");
+    
+    // 1. Manually clear the bus (GPIO 4=SDA, 5=SCL)
+    pinMode(4, OUTPUT);
+    pinMode(5, OUTPUT);
+    
+    // Toggle SCL 10 times to force the IMU to release SDA
+    for (int i = 0; i < 10; i++) {
+        digitalWrite(5, LOW);  delayMicroseconds(10);
+        digitalWrite(5, HIGH); delayMicroseconds(10);
+    }
+    
+    // Manual I2C STOP sequence
+    digitalWrite(4, LOW);  delayMicroseconds(10);
+    digitalWrite(5, HIGH); delayMicroseconds(10);
+    digitalWrite(4, HIGH); delayMicroseconds(10);
+
+    // 2. Start Wire at a very safe speed
+    
+    if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(100))) {
+        Wire.begin(4, 5, 50000); 
+    delay(50);
+
+    // 3. Force the IMU to reboot its internal controller
+    writeReg(0x60, 0xB0); 
+    delay(150); // Give it extra time to wake up
+
+    // 4. Critical: Verify we can actually read a real register
+    uint8_t id = readReg(0x00);
+    if (id != 0x05) {
+        Serial.printf("BUS STILL HUNG: ID=0x%02X. Try power cycling.\n", id);
+        return; 
+    }
+
+    // 5. Reconfigure from scratch
+    writeReg(0x08, 0x00); // Sensors OFF
+    writeReg(0x02, 0x40); // Auto-inc ON
+    writeReg(0x03, 0x1A); // 4g Scale
+    writeReg(0x04, 0x1B); // 512dps
+    writeReg(0x08, 0x03); // Sensors ON
+    xSemaphoreGive(i2cMutex);
+
+    
+    Serial.println("IMU Recovery Successful.");
+}
+    // VERIFICATION: Read back Register 0x03
+    uint8_t reg3 = readReg(0x03);
+    if (reg3 != 0x1B) {
+        Serial.printf("CRITICAL: Scale mismatch! Expected 0x1B, got 0x%02X\n", reg3);
+    }
+
+// Initialize the second I2C bus on pins 15 and 16
+    Wire1.begin(MAG_SDA, MAG_SCL, 50000); 
+
+    // Set to Continuous Measurement Mode
+    Wire1.beginTransmission(HMC_ADDR);
+    Wire1.write(0x02); // Select Mode register
+    Wire1.write(0x00); // Continuous measurement
+    if (Wire1.endTransmission() != 0) {
+        Serial.println("HMC5883L not found on GPIO 15/16");
+    } else {
+        Serial.println("HMC5883L Initialized on Wire1");
+    }
+
+
+#endif
+    // Both boards load offsets the same way
+    float j;
+    loadAccelOffsets(pitchOffset, rollOffset,j);
+
+}
+
+
+/*
+void initSensorsOLD() {
+    #if defined(BOARD_S3_TOUCH_128)
+    Wire.beginTransmission(QMI_ADDR);
+    if (Wire.endTransmission() == 0) {
+// 1. CTRL1: Enable Address Auto-Increment (0x40)
+        // This is VITAL for reading 6 bytes of GX,GY,GZ correctly.
+        writeReg(0x02, 0x40); 
+
+        // 2. Set Accel & Gyro Scales and LPFs (CTRL2 & CTRL3)
+        writeReg(0x03, 0x1A); // Accel: +/- 4g, LPF En, 21Hz
+        writeReg(0x04, 0x6A); // Gyro: +/- 512dps, LPF En, 21Hz
+
+        // 3. Set ODR (CTRL5): 100Hz
+        writeReg(0x06, 0x03);
+
+        // 4. CTRL7: Enable Gyro and Accel AND the AHRS/Motion Engine clock
+        // Bits: 0x03 (En Acc/Gyr) | 0x80 (Enable Sync Sample if needed)
+        // We'll stick to 0x03, but let's ensure it's written LAST to latch settings.
+        writeReg(0x08, 0x03); 
+
+        Serial.println("QMI8658C Registers Latched");
+    }
+
+    Wire1.begin(MAG_SDA, MAG_SCL, 400000); // 400kHz for stability as per user preference
+    Wire1.beginTransmission(HMC_ADDR);
+    Wire1.write(0x02); 
+    Wire1.write(0x00); 
+    if (Wire1.endTransmission() != 0) {
+        Serial.println("HMC5883L Fail");
+    } else {
+        Serial.println("HMC5883L Initialized");
+    }
+    #endif
+
+    // Load all persistent calibration
+    loadAccelOffsets(pitchOffset, rollOffset, slipOffset);
+    loadGyroBias(gyroBiasX, gyroBiasY, gyroBiasZ);
+}
+*/
+
+void getRawAccel(float &x, float &y, float &z) {
+    // Try to take the lock. Wait up to 10ms.
+    if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(10))) {
+        Wire.beginTransmission(QMI_ADDR);
+        Wire.write(0x35);
+        if (Wire.endTransmission(false) == 0) {
+            if (Wire.requestFrom(QMI_ADDR, 6) == 6) {
+                int16_t rx = Wire.read() | (Wire.read() << 8);
+                int16_t ry = Wire.read() | (Wire.read() << 8);
+                int16_t rz = Wire.read() | (Wire.read() << 8);
+
+                x = -rz / 8192.0f;
+                y = -ry / 8192.0f;
+                z = -rx / 8192.0f;
+            }
+        }
+        // ALWAYS release the lock
+        xSemaphoreGive(i2cMutex);
+    } else {
+        // Serial.println("I2C Bus Busy - Skipping Frame");
+    }
+}
+
+void getRawAccelold2(float &x, float &y, float &z) {
+    #if defined(BOARD_S3_TOUCH_128)
+    Wire.beginTransmission(QMI_ADDR);
+    Wire.write(0x35); // Start at AX_L
+    if (Wire.endTransmission(false) != 0) return;
+    
+    Wire.requestFrom(QMI_ADDR, 6);
+    if (Wire.available() >= 6) {
+        // Read into buffer to ensure no timing jitter
+        uint8_t buf[6];
+        for(int i=0; i<6; i++) buf[i] = Wire.read();
+
+        // Reconstruct: QMI8658 is Little Endian (L-byte first)
+        int16_t rawX = (int16_t)(buf[0] | (buf[1] << 8));
+        int16_t rawY = (int16_t)(buf[2] | (buf[3] << 8));
+        int16_t rawZ = (int16_t)(buf[4] | (buf[5] << 8));
+
+        // Divisor for 4g scale is 8192.0
+        float rX = rawX / 8192.0f;
+        float rY = rawY / 8192.0f;
+        float rZ = rawZ / 8192.0f;
+
+        // Axis Remap
+        x = rZ; 
+        y = -rY; 
+        z = -rX; 
+    }
+    #endif
+}
+
+void getRawAccelold1(float &x, float &y, float &z) {
+    #if defined(BOARD_S3_TOUCH_128)
+    Wire.beginTransmission(QMI_ADDR);
+    Wire.write(0x35); 
+    if (Wire.endTransmission(false) != 0) return;
+    Wire.requestFrom(QMI_ADDR, 6);
+    if (Wire.available() >= 6) {
+        int16_t rawX = Wire.read() | (Wire.read() << 8);
+        int16_t rawY = Wire.read() | (Wire.read() << 8);
+        int16_t rawZ = Wire.read() | (Wire.read() << 8);
+   // Divisor is 8192.0f for 4g scale!
+    float rX = rawX / 8192.0f;
+    float rY = rawY / 8192.0f;
+    float rZ = rawZ / 8192.0f;
+
+    // AXIS REMAP (Perpendicular Mount)
+    x = -rZ; // Forward
+    y = -rY; // Lateral
+    z = -rX; // Vertical
+
+    }
+    #endif
+}
+
+
+
+void getRawGyro(float &gx, float &gy, float &gz) {
+#if defined(BOARD_S3_TOUCH_128)
+
+    Wire.beginTransmission(QMI_ADDR);
+    Wire.write(0x3B); // GYRO_X_L
+    Wire.endTransmission(false);
+
+    Wire.requestFrom(QMI_ADDR, 6);
+    if (Wire.available() < 6) return;
+
+    int16_t rawX = (int16_t)(Wire.read() | (Wire.read() << 8));
+    int16_t rawY = (int16_t)(Wire.read() | (Wire.read() << 8));
+    int16_t rawZ = (int16_t)(Wire.read() | (Wire.read() << 8));
+
+    // Sensitivity for ±256 dps
+    constexpr float GYRO_SENS = 64.0f; // LSB per °/s
+
+    float x_dps = rawX / GYRO_SENS;
+    float y_dps = rawY / GYRO_SENS;
+    float z_dps = rawZ / GYRO_SENS;
+
+    // Apply your proven axis remap
+    gx =  -z_dps;   // pitch rate
+    gy = -y_dps;   // roll rate
+    gz = -x_dps;   // yaw rate
+
+#endif
+}
+
+
+/*
+void getRawGyroOLD(float &gx, float &gy, float &gz) {
+#if defined(BOARD_S3_TOUCH_128)
+    Wire.beginTransmission(QMI_ADDR);
+    Wire.write(0x3B); 
+    Wire.endTransmission(false);
+    Wire.requestFrom(QMI_ADDR, 6);
+    if (Wire.available() >= 6) {
+        int16_t rgx = Wire.read() | (Wire.read() << 8);
+        int16_t rgy = Wire.read() | (Wire.read() << 8);
+        int16_t rgz = Wire.read() | (Wire.read() << 8);
+        
+        // IMPORTANT: Ensure we divide by 64.0 for 512dps scale
+        // If it's still erratic, try 32.0 (for 1024dps) or 16.0 (for 2048dps)
+        float sensitivity = 64.0f; 
+
+        // Apply remap for your perpendicular mount
+        gx = (float)rgz / sensitivity;  // Pitch Rate
+        gy = -(float)rgy / sensitivity; // Roll Rate
+        gz = -(float)rgx / sensitivity; // Yaw Rate
+      //  gx=0;  gy=0;   gz=0;
+    }
+#endif
+}
+*/
+void getRawMag(float &x, float &y, float &z) {
+    #if defined(BOARD_S3_TOUCH_128)
+    Wire1.beginTransmission(HMC_ADDR);
+    Wire1.write(0x03); 
+    if (Wire1.endTransmission(false) != 0) return;
+    Wire1.requestFrom(HMC_ADDR, 6);
+    if (Wire1.available() >= 6) {
+        int16_t rawXi = (Wire1.read() << 8) | Wire1.read();
+        int16_t rawZi = (Wire1.read() << 8) | Wire1.read();
+        int16_t rawYi = (Wire1.read() << 8) | Wire1.read();
+        x = (float)rawYi; 
+        y = (float)rawXi; 
+        z = -(float)rawZi; 
+    }
+    #endif
+}
+
+// --- FUSED AHRS LOGIC ---
+
+void updateAHRS(FlightData &data, float magOffset, float /*alpha unused*/) {
+
+    static float q0 = 1.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f; // quaternion
+    static float exInt = 0.0f, eyInt = 0.0f, ezInt = 0.0f; // integral error
+
+    // --- Delta time ---
+    static unsigned long lastMicros = 0;
+    unsigned long now = micros();
+    if (lastMicros == 0 || now <= lastMicros) {
+        lastMicros = now;
+        return;
+    }
+    float dt = (now - lastMicros) * 1e-6f;
+    if (dt > 0.1f) dt = 0.01f; // Cap dt at 100ms to prevent math explosions
+    lastMicros = now;
+
+    // --- Read sensors ---
+    float ax, ay, az;
+    float gx, gy, gz;
+    float mx, my, mz;
+
+    getRawAccel(ax, ay, az);
+    getRawGyro(gx, gy, gz);
+    getRawMag(mx, my, mz);
+
+    // Remove gyro bias (still useful even with Ki)
+    gx -= gyroBiasX;
+    gy -= gyroBiasY;
+    gz -= gyroBiasZ;
+
+    // Convert gyro to rad/s (you already scaled to deg/s)
+    gx *= 0.0174533f;
+    gy *= 0.0174533f;
+    gz *= 0.0174533f;
+
+    // --- Normalize accelerometer ---
+    float norm = ax*ax + ay*ay + az*az;
+    if (norm < 1e-6f) return;
+    norm = invSqrt(norm);
+    ax *= norm; ay *= norm; az *= norm;
+
+    // --- Normalize magnetometer ---
+    mx = (mx - magOffX) * magScaleX;
+    my = (my - magOffY) * magScaleY;
+    mz = (mz - magOffZ) * magScaleZ;
+
+    norm = mx*mx + my*my + mz*mz;
+    if (norm < 1e-6f) return;
+    norm = invSqrt(norm);
+    mx *= norm; my *= norm; mz *= norm;
+
+    // --- Estimated gravity vector ---
+    float vx = 2.0f*(q1*q3 - q0*q2);
+    float vy = 2.0f*(q0*q1 + q2*q3);
+    float vz = q0*q0 - q1*q1 - q2*q2 + q3*q3;
+
+    // --- Estimated magnetic field ---
+    float hx = 2.0f*mx*(0.5f - q2*q2 - q3*q3) +
+               2.0f*my*(q1*q2 - q0*q3) +
+               2.0f*mz*(q1*q3 + q0*q2);
+
+    float hy = 2.0f*mx*(q1*q2 + q0*q3) +
+               2.0f*my*(0.5f - q1*q1 - q3*q3) +
+               2.0f*mz*(q2*q3 - q0*q1);
+
+    float bx = sqrtf(hx*hx + hy*hy);
+    float bz = 2.0f*mx*(q1*q3 - q0*q2) +
+               2.0f*my*(q2*q3 + q0*q1) +
+               2.0f*mz*(0.5f - q1*q1 - q2*q2);
+
+    float wx = 2.0f*(bx*(0.5f - q2*q2 - q3*q3) + bz*(q1*q3 - q0*q2));
+    float wy = 2.0f*(bx*(q1*q2 - q0*q3) + bz*(q0*q1 + q2*q3));
+    float wz = 2.0f*(bx*(q0*q2 + q1*q3) + bz*(0.5f - q1*q1 - q2*q2));
+
+    // --- Error is cross product ---
+float ex = (ay*vz - az*vy); // + (my*wz - mz*wy); 
+float ey = (az*vx - ax*vz); // + (mz*wx - mx*wz);
+float ez = (ax*vy - ay*vx); // + (mx*wy - my*wx);
+
+    
+    // --- Integral feedback ---
+    exInt += ex * Ki * dt;
+    eyInt += ey * Ki * dt;
+    ezInt += ez * Ki * dt;
+
+    // --- Apply feedback ---
+    gx += Kp*ex + exInt;
+    gy += Kp*ey + eyInt;
+    gz += Kp*ez + ezInt;
+
+    // --- Integrate quaternion ---
+    // Standard 1st order integration
+float q0_dot = 0.5f * (-q1 * gx - q2 * gy - q3 * gz);
+float q1_dot = 0.5f * ( q0 * gx + q2 * gz - q3 * gy);
+float q2_dot = 0.5f * ( q0 * gy - q1 * gz + q3 * gx);
+float q3_dot = 0.5f * ( q0 * gz + q1 * gy - q2 * gx);
+
+q0 += q0_dot * dt;
+q1 += q1_dot * dt;
+q2 += q2_dot * dt;
+q3 += q3_dot * dt;
+
+    // --- Normalize quaternion ---
+    norm = invSqrt(q0*q0 + q1*q1 + q2*q2 + q3*q3);
+    q0 *= norm; q1 *= norm; q2 *= norm; q3 *= norm;
+
+    // === Euler angles ===
+    data.roll  = atan2f(2*(q0*q1 + q2*q3),
+                        1 - 2*(q1*q1 + q2*q2)) * 57.29578f;
+
+    data.pitch = asinf(2*(q0*q2 - q3*q1)) * 57.29578f;
+
+    float yaw = atan2f(2*(q0*q3 + q1*q2),
+                       1 - 2*(q2*q2 + q3*q3)) * 57.29578f;
+
+    yaw += magOffset;
+    if (yaw < 0) yaw += 360;
+    if (yaw >= 360) yaw -= 360;
+    data.heading = yaw;
+
+    // === Slip (unchanged logic) ===
+    if (ay > 0.8f) ay = 0.8f;
+    if (ay < -0.8f) ay = -0.8f;
+    data.slip = (ay * 0.1f) + (data.slip * 0.9f);
+}
+
+
+
+
+void updateAHRS_UNUSED(FlightData &data, float magOffset, float alpha) {
+    // 1. Delta Time Calculation
+    static unsigned long lastMicros = 0;
+    unsigned long now = micros();
+    
+    // Safety for first run or timer wrap-around
+    if (lastMicros == 0 || now <= lastMicros) {
+        lastMicros = now;
+        return; 
+    }
+    
+    float dt = (now - lastMicros) / 1000000.0f;
+    lastMicros = now;
+
+    // 2. Accelerometer (The Long-term Gravity Reference)
+    float accP, accR;
+    float rawAX, rawAY, rawAZ;
+    getRawAccel(rawAX, rawAY, rawAZ);
+
+  /*  static float smoothAX = 0, smoothAY = 0, smoothAZ = 1.0;
+    float ax, ay, az;
+    getRawAccel(ax, ay, az);
+
+    // Low-pass filter: adjust 0.1f (lower = smoother, but more lag)
+    smoothAX = (ax * 0.1f) + (smoothAX * 0.9f);
+    smoothAY = (ay * 0.1f) + (smoothAY * 0.9f);
+    smoothAZ = (az * 0.1f) + (smoothAZ * 0.9f);
+    
+    accP = atan2(-smoothAX, sqrt(smoothAY * smoothAY + smoothAZ * smoothAZ)) * 57.29578f - pitchOffset;
+    accR = atan2(smoothAY, smoothAZ) * 57.29578f- rollOffset;
+*/
+
+    
+    // Calculate angles from Accel (Inverted AX to match your forward mounting)
+    accP = atan2(-rawAX, sqrt(rawAY * rawAY + rawAZ * rawAZ)) * 57.29578f - pitchOffset;
+    accR = atan2(rawAY, rawAZ) * 57.29578f - rollOffset;
+
+    // 3. Gyroscope (The Short-term Movement Reference)
+    float gx, gy, gz;
+    getRawGyro(gx, gy, gz);
+    
+    // Subtract biases
+    float pitchRate = (gx - gyroBiasX)/256;
+    float rollRate  = (gy - gyroBiasY)/256;
+    //float rollRate  = 0; //- I don't want roll compensation
+     Serial.printf(" pitch %0.2f  roll  %0.2f  \n",pitchRate, rollRate);
+    if (abs(pitchRate)<0.2) pitchRate=0;
+    if (abs(rollRate)<0.2) rollRate=0;
+    pitchRate=0;
+    rollRate=0;
+    //Serial.printf(" pitch %0.2f  roll  %0.2f  \n",pitchRate, rollRate);
+    // 4. THE FUSION (Complimentary Filter)
+    // If alpha is 0.98, we trust the Gyro integration for 98% of the new angle
+    // and use the Accel to nudge it back to level for the remaining 2%.
+    data.pitch = alpha * (data.pitch - pitchRate * dt) + (1.0f - alpha) * accP;
+    data.roll  = alpha * (data.roll + rollRate * dt) + (1.0f - alpha) * accR; 
+ 
+    // 5. Slip (Lateral Force) - smoothed separately
+    if (rawAY>.8) rawAY=0.8;
+    if (rawAY<-0.8) rawAY=-0.8;
+    float correctedAy = -rawAY;// - slipOffset;
+    data.slip = (correctedAy * 0.1f) + (data.slip * 0.9f);
+    //Serial.printf("aY %0.2f   slip %0.2f \n",rawAY,data.slip);
+    // 6. Magnetometer (Heading)
+    float rx, ry, rz;
+    getRawMag(rx, ry, rz);
+    float calX = (rx - magOffX) * magScaleX;
+    float calY = (ry - magOffY) * magScaleY;
+    float calZ = (rz - magOffZ) * magScaleZ;
+
+    float rR = data.roll  * 0.0174533f;
+    float rP = data.pitch * 0.0174533f;
+
+    float Xh = calX * cos(rP) + calZ * sin(rP);
+    float Yh = calX * sin(rR) * sin(rP) + calY * cos(rR) - calZ * sin(rR) * cos(rP);
+
+    float h = atan2(-Yh, Xh) * 57.29578f + magOffset;
+    if (h < 0) h += 360;
+    if (h >= 360) h -= 360;
+
+    // Smooth heading
+    if (data.heading < 0) {
+        data.heading = h; 
+    } else {
+        float diff = h - data.heading;
+        if (diff > 180) diff -= 360; 
+        else if (diff < -180) diff += 360;
+        data.heading += diff * 0.1f;
+        if (data.heading < 0) data.heading += 360; 
+        else if (data.heading >= 360) data.heading -= 360;
+    }
+}
+
+// --- CALIBRATION LOGIC ---
+
+void updateAccelOffsets(float p, float r) {
+    float ax, ay, az;
+    getRawAccel(ax, ay, az);
+    
+    // We capture raw values here because p and r passed in are already compensated
+    // We want the raw "error" to store as the new offset
+    float rawP = atan2(-ax, sqrt(ay * ay + az * az)) * 57.29578f;
+    float rawR = atan2(ay, az) * 57.29578f;
+
+    pitchOffset = rawP;
+    rollOffset = rawR;
+    slipOffset = ay; // Capture lateral G as zero
+    
+    saveAccelOffsets(pitchOffset, rollOffset, slipOffset);
+    Serial.printf("Saved Level: P:%.2f R:%.2f S:%.3f\n", pitchOffset, rollOffset, slipOffset);
+}
+
+void setMagOffsets(float ox, float oy, float oz, float sx, float sy, float sz) {
+    magOffX = ox; magOffY = oy; magOffZ = oz;
+    magScaleX = sx; magScaleY = sy; magScaleZ = sz;
+    saveAdvancedMagCal(ox, oy, oz, sx, sy, sz);
+}
+
+// --- TOUCH LOGIC ---
+
+bool getCapTouch(uint16_t *x, uint16_t *y) {
+    Wire.beginTransmission(TOUCH_I2C_ADD);
+    Wire.write(0x02); 
+    if (Wire.endTransmission() != 0) return false;
+    Wire.requestFrom(TOUCH_I2C_ADD, 5);
+    if (Wire.available() < 5) return false;
+    uint8_t tp = Wire.read();
+    if (tp == 0 || tp > 1) return false;
+    uint8_t xH = Wire.read() & 0x0F, xL = Wire.read(), yH = Wire.read() & 0x0F, yL = Wire.read();
+    uint16_t rx = (xH << 8) | xL, ry = (yH << 8) | yL;
+    if (rx > 240 || ry > 240) return false; 
+    *x = rx; *y = ry;
+    return true;
+}
+
+// Dummy/Utility functions
+void debugRawGPS() { if (ss.available()) { while (ss.available()) Serial.print((char)ss.read()); } }
+void getRawMag(float &x, float &y, float &z); // Already implemented above
+void getCompensatedAngles(float &p, float &r) { 
+    float ax, ay, az; getRawAccel(ax, ay, az);
+    p = (atan2(-ax, sqrt(ay * ay + az * az)) * 57.29578f) - pitchOffset;
+    r = (atan2(ay, az) * 57.29578f) - rollOffset;
+}
+
+
+void calibrateGyro() {
+    float sumX = 0, sumY = 0, sumZ = 0;
+    const int samples = 100;
+
+    Serial.println("Calibrating Gyro... Keep device STILL");
+
+    for (int i = 0; i < samples; i++) {
+        float gx, gy, gz;
+        getRawGyro(gx, gy, gz);
+        sumX += gx;
+        sumY += gy;
+        sumZ += gz;
+        delay(10); // Small delay between samples
+    }
+
+    gyroBiasX = sumX / samples;
+    gyroBiasY = sumY / samples;
+    gyroBiasZ = sumZ / samples;
+
+    // Save to NVS so we don't have to do this every flight
+    saveGyroBias(gyroBiasX, gyroBiasY, gyroBiasZ);
+
+    Serial.printf("Gyro Bias Saved: X:%.3f Y:%.3f Z:%.3f\n", gyroBiasX, gyroBiasY, gyroBiasZ);
+}
+
+static float lastMag = 1.0f;
+bool isMoving() {
+    float ax, ay, az;
+    getRawAccel(ax, ay, az);
+    
+    // Total G-force magnitude
+    float currentMag = sqrt(ax * ax + ay * ay + az * az);
+    float delta = abs(currentMag - lastMag);
+    lastMag = currentMag;
+
+    uint16_t tx, ty;
+    bool touched = getCapTouch(&tx, &ty);
+
+    // Movement threshold (0.05G) or screen touch
+    return (delta > 0.05f || touched);
+}

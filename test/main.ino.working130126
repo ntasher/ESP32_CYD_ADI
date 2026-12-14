@@ -1,0 +1,183 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include "LGFX_Config.h"
+
+// --- CONFIGURATION ---
+const float lowPassFilter = 0.12; 
+const int magRotation = 90; 
+const float pitchScale = 4;   // <--- ADJUST THIS for Pitch Zoom (Standard was 8.0)
+const float pixelsPerDegree = 1.33; // Compass zoom
+
+// --- CALIBRATION ---
+const float offsetX = 65.0;  
+const float offsetY = -165.0; 
+const float offsetZ = 0;      
+
+// --- OBJECTS ---
+static LGFX tft;                 
+static LGFX_Sprite canvas(&tft); 
+static LGFX_Sprite world(&tft);  
+
+// --- DATA GLOBALS ---
+enum SensorType { S_NONE, S_ICM20948 };
+SensorType detectedSensor = S_NONE;
+uint8_t sensorAddr = 0x68;
+
+float pitch = 0, roll = 0, slip = 0, heading = -1.0; 
+float mx, my, mz;
+
+const uint16_t cWhite = 0xFFFF, cBlack = 0x0000, cYellow = 0xFFE0, cCyan = 0x07FF;
+uint16_t SKY_T, SKY_L, ERT_T, ERT_B;
+
+// --- SENSOR LOGIC ---
+void probeSensors() {
+    Wire.beginTransmission(0x68);
+    if (Wire.endTransmission() == 0) {
+        sensorAddr = 0x68;
+        Wire.beginTransmission(0x68); Wire.write(0x7F); Wire.write(0x00); Wire.endTransmission(); 
+        Wire.beginTransmission(0x68); Wire.write(0x06); Wire.write(0x01); Wire.endTransmission(); 
+        Wire.beginTransmission(0x68); Wire.write(0x0F); Wire.write(0x02); Wire.endTransmission(); 
+        delay(10);
+        Wire.beginTransmission(0x0C); Wire.write(0x31); Wire.write(0x08); Wire.endTransmission();
+        detectedSensor = S_ICM20948;
+    }
+}
+
+void updateAHRS() {
+    if (detectedSensor != S_ICM20948) return;
+    Wire.beginTransmission(sensorAddr); Wire.write(0x2D); Wire.endTransmission(false);
+    Wire.requestFrom(sensorAddr, 6);
+    if (Wire.available() >= 6) {
+        int16_t ax = (Wire.read() << 8) | Wire.read();
+        int16_t ay = (Wire.read() << 8) | Wire.read();
+        int16_t az = (Wire.read() << 8) | Wire.read();
+        float rR = atan2(ay, az); 
+        float rP = atan2(-(ax / 16384.0), sqrt((ay / 16384.0) * (ay / 16384.0) + (az / 16384.0) * (az / 16384.0)));
+        pitch = (rP * 57.29578 * lowPassFilter) + (pitch * (1.0 - lowPassFilter));
+        roll  = (rR * 57.29578 * lowPassFilter) + (roll  * (1.0 - lowPassFilter));
+        slip  = (-(ay / 16384.0) * lowPassFilter) + (slip * (1.0 - lowPassFilter));
+    }
+    Wire.beginTransmission(0x0C); Wire.write(0x11); Wire.endTransmission(false);
+    Wire.requestFrom(0x0C, 8);
+    if (Wire.available() >= 6) {
+        int16_t lx = (Wire.read() | (Wire.read() << 8));
+        int16_t ly = (Wire.read() | (Wire.read() << 8));
+        int16_t lz = (Wire.read() | (Wire.read() << 8));
+        Wire.read(); 
+        mx = (float)lx - offsetX; my = (float)ly - offsetY; mz = (float)lz - offsetZ;
+        float phi = roll * 0.01745, theta = pitch * 0.01745;
+        float Xh = mx * cos(theta) + mz * sin(theta);
+        float Yh = mx * sin(phi) * sin(theta) + my * cos(phi) - mz * sin(phi) * cos(theta);
+        float h = atan2(-Yh, Xh) * 57.29578 + magRotation;
+        if (h < 0) h += 360; if (h >= 360) h -= 360;
+        if (heading < 0) heading = h;
+        else {
+            float diff = h - heading;
+            if (diff > 180) diff -= 360; else if (diff < -180) diff += 360;
+            heading += diff * lowPassFilter;
+            if (heading < 0) heading += 360; else if (heading >= 360) heading -= 360;
+        }
+    }
+}
+
+uint16_t blend(uint16_t c1, uint16_t c2, float p) {
+    p = constrain(p, 0.0f, 1.0f);
+    uint16_t r1 = (c1 >> 11) & 0x1F, g1 = (c1 >> 5) & 0x3F, b1 = c1 & 0x1F;
+    uint16_t r2 = (c2 >> 11) & 0x1F, g2 = (c2 >> 5) & 0x3F, b2 = c2 & 0x1F;
+    return ((uint16_t)(r1+(r2-r1)*p) << 11) | ((uint16_t)(g1+(g2-g1)*p) << 5) | (uint16_t)(b1+(b2-b1)*p);
+}
+
+void renderInstrument(float p, float r, float s, float h) {
+    int cx = 120, cy = 120;
+    world.fillSprite(cBlack);
+    int hY = cy + (p * pitchScale); // Use the zoom parameter here
+
+    // 1. Horizon & Pitch Ladder
+    for (int y = 0; y < 240; y++) {
+        uint16_t col = (y < hY) ? blend(SKY_T, SKY_L, (float)y/max(1,hY)) : blend(ERT_T, ERT_B, (float)(y-hY)/max(1,240-hY));
+        world.drawFastHLine(0, y, 240, col);
+    }
+    world.setTextColor(cWhite);
+    for (int i = -90; i <= 90; i += 5) {
+        int yPos = hY - (i * pitchScale); // Use the zoom parameter here
+        if (yPos > -40 && yPos < 280) {
+            if (i % 10 == 0) {
+                world.drawFastHLine(cx - 35, yPos, 70, cWhite);
+                if (i != 0) { world.setCursor(cx-58, yPos-7); world.print(abs(i)); world.setCursor(cx+42, yPos-7); world.print(abs(i)); }
+            } else world.drawFastHLine(cx - 12, yPos, 24, cWhite);
+        }
+    }
+
+    // 2. Rotating Ticks & Sky Pointer
+    for (int a = -60; a <= 60; a += 10) {
+        if (a == 0) continue;
+        float rad = (a - 90) * 0.01745;
+        int x1 = 120 + cos(rad) * 105, y1 = 120 + sin(rad) * 105;
+        int x2 = 120 + cos(rad) * (abs(a) % 30 == 0 ? 92 : 98);
+        int y2 = 120 + sin(rad) * (abs(a) % 30 == 0 ? 92 : 98);
+        world.drawLine(x1, y1, x2, y2, cWhite);
+    }
+    world.fillTriangle(120, 25, 114, 15, 126, 15, cWhite);
+
+    canvas.fillSprite(cBlack);
+    world.pushRotated(&canvas, r, cBlack);
+    
+    // 3. STATIC HUD
+    canvas.fillTriangle(120, 25, 114, 35, 126, 35, cWhite);
+    canvas.drawTriangle(120, 25, 114, 35, 126, 35, cBlack);
+
+    int slipX = 120 + constrain(s * 150, -20, 20);
+    canvas.fillRect(slipX - 8, 37, 16, 4, cWhite);
+
+    canvas.fillRect(45, 118, 40, 4, cYellow); canvas.fillRect(155, 118, 40, 4, cYellow);
+    canvas.fillRect(85, 118, 4, 15, cYellow); canvas.fillRect(151, 118, 4, 15, cYellow);
+    canvas.fillCircle(120, 120, 5, cYellow);
+
+    // 4. CLEAN COMPASS TAPE
+    int tapeY = 205; 
+    canvas.fillRect(0, tapeY, 240, 35, tft.color565(15, 15, 15));
+    canvas.drawFastHLine(0, tapeY, 240, tft.color565(80, 80, 80));
+    
+    for (int ang = (int)h - 95; ang <= (int)h + 95; ang++) {
+        if (ang % 5 == 0) {
+            int xPos = 120 + (ang - h) * pixelsPerDegree;
+            if (xPos >= 0 && xPos <= 240) {
+                int normAng = (ang + 360) % 360;
+                if (normAng % 90 == 0) { 
+                    canvas.drawFastVLine(xPos, tapeY, 10, cWhite);
+                    canvas.setTextColor(cWhite); canvas.setFont(&fonts::FreeSansBold12pt7b);
+                    canvas.setTextDatum(top_center);
+                    if (normAng == 0) canvas.drawString("N", xPos, tapeY + 11);
+                    else if (normAng == 90) canvas.drawString("E", xPos, tapeY + 11);
+                    else if (normAng == 180) canvas.drawString("S", xPos, tapeY + 11);
+                    else if (normAng == 270) canvas.drawString("W", xPos, tapeY + 11);
+                } else if (normAng % 10 == 0) {
+                    canvas.drawFastVLine(xPos, tapeY, 6, tft.color565(200, 200, 200));
+                } else {
+                    canvas.drawFastVLine(xPos, tapeY, 3, tft.color565(100, 100, 100));
+                }
+            }
+        }
+    }
+    canvas.fillRoundRect(90, tapeY - 5, 60, 26, 3, tft.color565(30,30,30));
+    canvas.drawRoundRect(90, tapeY - 5, 60, 26, 3, cWhite);
+    canvas.setTextColor(cCyan); canvas.drawNumber((int)h, 120, tapeY - 3);
+
+    tft.startWrite(); canvas.pushSprite(0, 0); tft.endWrite();
+}
+
+void setup() {
+    Serial.begin(115200);
+    pinMode(3, OUTPUT); digitalWrite(3, HIGH);
+    tft.init(); tft.setRotation(0);
+    Wire.begin(4, 5); probeSensors();
+    SKY_T = tft.color565(0, 40, 150); SKY_L = tft.color565(140, 190, 255);
+    ERT_T = tft.color565(100, 70, 20); ERT_B = tft.color565(30, 15, 0);
+    canvas.createSprite(240, 240); world.createSprite(240, 240);
+    world.setPivot(120, 120);
+}
+
+void loop() {
+    updateAHRS();
+    renderInstrument(pitch, roll, slip, heading);
+}

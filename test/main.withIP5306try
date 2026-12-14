@@ -1,0 +1,337 @@
+#include <Arduino.h>
+#include <Wire.h> 
+#include <Adafruit_Sensor.h>
+#include <Adafruit_ADXL345_U.h>
+#include "LGFX_Config.h"
+#include "esp_sleep.h"
+
+// --- OBJECTS ---
+static LGFX tft;                 
+static LGFX_Sprite canvas(&tft); 
+static LGFX_Sprite world(&tft);  
+Adafruit_ADXL345_Unified accel = Adafruit_ADXL345_Unified(12345);
+#define LED 8
+#define IP5306_ADDR          0x75
+#define IP5306_REG_SYS_CTL0  0x00
+#define IP5306_REG_SYS_CTL1  0x01
+#define IP5306_REG_SYS_CTL2  0x02
+#define IP5306_REG_READ0     0x70
+#define IP5306_REG_READ1     0x71
+
+// --- SETTINGS & CALIBRATION ---
+float filterAlpha = 0.92;      // Smoothness (0.95 = very smooth, 0.1 = jittery)
+float pitchOffset = 0;
+float rollOffset = 0;
+bool isCalibrated = false;
+
+float filteredPitch = 0;
+float filteredRoll = 0;
+float filteredSlip = 0;
+
+// Colors & Constants
+uint16_t SKY_T, SKY_M, SKY_L, ERT_T, ERT_B;
+const uint16_t cWhite = 0xFFFF, cBlack = 0x0000, cYellow = 0xFFE0;
+const int side = 240; 
+const int degPerPixel = 8; 
+
+unsigned long lastScanTime = 0;
+unsigned long lastPrintTime = 0;
+float offsetX = 0, offsetY = 0, offsetZ = 0;
+
+// --- CORE FUNCTIONS ---
+
+uint16_t blend(uint16_t c1, uint16_t c2, float p) {
+    p = constrain(p, 0.0f, 1.0f);
+    uint16_t r1 = (c1 >> 11) & 0x1F, g1 = (c1 >> 5) & 0x3F, b1 = c1 & 0x1F;
+    uint16_t r2 = (c2 >> 11) & 0x1F, g2 = (c2 >> 5) & 0x3F, b2 = c2 & 0x1F;
+    uint16_t r = r1 + (r2 - r1) * p;
+    uint16_t g = g1 + (g2 - g1) * p;
+    uint16_t b = b1 + (b2 - b1) * p;
+    return (r << 11) | (g << 5) | b;
+}
+
+void scanI2C() {
+    Serial.println("\n--- I2C Scanner ---");
+    byte count = 0;
+    for (byte address = 1; address < 127; address++) {
+        Wire.beginTransmission(address);
+        if (Wire.endTransmission() == 0) {
+            Serial.printf("Found 0x%02X", address);
+            if (address == 0x15) Serial.print(" (Touch)");
+            if (address == 0x53) Serial.print(" (ADXL345)");
+            Serial.println();
+            count++;
+        }
+    }
+    if (count == 0) Serial.println("No devices!");
+    Serial.println("------------------\n");
+}
+
+void renderInstrument(float pitch, float roll, float slip) {
+    int cx = 120, cy = 120;
+
+    // 1. Draw World to Background Sprite
+    world.fillSprite(cBlack);
+    int horizonY = cy + (pitch * degPerPixel); 
+    
+    for (int y = 0; y < side; y++) {
+        uint16_t col;
+        if (y < horizonY) {
+            float p = (float)y / (float)max(1, horizonY);
+            col = (p < 0.5) ? blend(SKY_T, SKY_M, p * 2.0) : blend(SKY_M, SKY_L, (p - 0.5) * 2.0);
+        } else {
+            float p = 0.2 + (0.8 * (float)(y - horizonY) / (float)max(1, side - horizonY));
+            col = blend(ERT_T, ERT_B, p);
+        }
+        world.drawFastHLine(0, y, side, col);
+    }
+
+    // Pitch Ladder
+    for (float i = -90; i <= 90; i += 2.5) {
+        int yPos = horizonY - (i * degPerPixel);
+        if (yPos > -20 && yPos < side + 20) {
+            int w = (fmod(abs(i), 10.0) == 0) ? 80 : ((fmod(abs(i), 5.0) == 0) ? 45 : 20);
+            world.drawFastHLine(cx - w/2, yPos, w, cWhite);
+            if (fmod(abs(i), 5.0) == 0 && abs(i) > 0) {
+                world.setTextColor(cWhite);
+                world.setCursor(cx - (w/2) - 22, yPos - 4); world.printf("%d", (int)abs(i));
+                world.setCursor(cx + (w/2) + 5, yPos - 4); world.printf("%d", (int)abs(i));
+            }
+        }
+    }
+
+    // Roll Scale
+    int rollTicks[] = {-60, -45, -30, -20, -10, 0, 10, 20, 30, 45, 60};
+    for (int t : rollTicks) {
+        float rad = (t - 90) * 0.0174533f;
+        int x1 = cx + cos(rad) * 115, y1 = cy + sin(rad) * 115;
+        if (t == 0) world.fillTriangle(cx + cos(rad)*104, cy + sin(rad)*104, x1-6, y1, x1+6, y1, cWhite);
+        else if (abs(t) == 45) world.fillSmoothCircle(cx + cos(rad)*110, cy + sin(rad)*110, 3, cWhite);
+        else {
+            int len = (abs(t) == 30 || abs(t) == 60) ? 12 : 6;
+            world.drawLine(x1, y1, cx + cos(rad)*(115-len), cy + sin(rad)*(115-len), cWhite);
+        }
+    }
+
+    // 2. Rotate World into Final Canvas
+    canvas.fillSprite(cBlack);
+    world.pushRotated(&canvas, roll, cBlack);
+
+    // 3. Stationary Overlays (HUD)
+    int offsetY = 15; 
+    canvas.fillTriangle(cx, offsetY, cx - 10, offsetY + 15, cx + 10, offsetY + 15, cWhite);
+    int slipY = offsetY + 17;
+    canvas.drawFastVLine(cx - 15, slipY, 10, cWhite);
+    canvas.drawFastVLine(cx + 15, slipY, 10, cWhite);
+    
+    // Slip indicator (The brick)
+    int brickX = cx + (slip * 60); // Sensitivity multiplier
+    brickX = constrain(brickX, cx - 14, cx + 14);
+    canvas.fillRect(brickX - 8, slipY + 2, 16, 6, cWhite);
+
+    // The Bird
+    canvas.fillRect(cx - 70, cy - 2, 45, 6, cYellow); 
+    canvas.fillRect(cx - 30, cy - 2, 6, 15, cYellow); 
+    canvas.fillRect(cx + 25, cy - 2, 45, 6, cYellow); 
+    canvas.fillRect(cx + 25, cy - 2, 6, 15, cYellow); 
+    canvas.fillCircle(cx, cy, 5, cYellow);
+
+    // 4. Final Hardware Push
+    tft.startWrite();
+    canvas.pushSprite(0, 0);
+    tft.endWrite();
+}
+
+void setup() {
+    Serial.begin(115200);
+    Wire.begin(4, 5); 
+/*
+    if(!accel.begin()) {
+        Serial.println("ADXL345 NOT FOUND!");
+    } else {
+        accel.setRange(ADXL345_RANGE_2_G);
+        Serial.println("ADXL345 Connected.");
+    }
+*/
+    pinMode(3, OUTPUT); digitalWrite(3, HIGH);
+    pinMode(LED,OUTPUT);
+    tft.init();
+    tft.setRotation(0);
+    
+    SKY_T = tft.color565(0, 25, 110); SKY_M = tft.color565(0, 90, 200); SKY_L = tft.color565(155, 215, 255);
+    ERT_T = tft.color565(145, 95, 35); ERT_B = tft.color565(45, 22, 2);
+
+    canvas.setColorDepth(16);
+    canvas.createSprite(240, 240);
+    world.setColorDepth(16);
+    world.createSprite(240, 240);
+    world.setPivot(120, 120);
+    
+  //  while(1)
+  //  {
+  delay(5000);  
+
+  scanI2C();
+
+// writeRegisterBit(byte reg, uint8_t bitNum, bool state) 
+
+    /*
+    Register 0x00
+    Bit 0 - 
+    Bit 1 - standby mode enable (1)
+    Bit 2 - automatic load detection */
+
+
+
+//    writeRegisterBit(0x00, 0, true);
+    writeRegister(0x00,0x33);
+    writeRegister(0x01,0x24); 
+
+  // Example API Usage:
+  // 1. Enable Boost Output (Keep On)
+  //setBoostKeepOn(false);
+  
+  // 2. Set Power Off method: true = Long Press, false = Double Click
+  //setPowerOffMethod(true); 
+
+  // 3. Set Light Load Shutdown Timeout: 0=8s, 1=32s, 2=16s, 3=64s
+  //setLightLoadTimeout(0); 
+
+  Serial.println("\n--- Status After Config ---");
+  printIP5306Status();
+  //  delay(1000);
+  //  }
+
+  Serial.println("Calibration starting in 3 seconds... Keep it level!");
+    delay(3000);
+}
+bool ledStat;
+void loop() {
+    unsigned long now = millis();
+    sensors_event_t event; 
+ //   accel.getEvent(&event);
+
+    // 1. RAW DATA
+    float rawX = event.acceleration.x;
+    float rawY = event.acceleration.y;
+    float rawZ = event.acceleration.z;
+
+    // 2. MULTI-AXIS CALIBRATION (Run once at 5 seconds)
+    if (!isCalibrated && now > 5000) {
+        offsetX = rawX;      // Should be 0 when level
+        offsetY = rawY;      // Should be 0 when level
+        offsetZ = rawZ - 9.81f; // Should be 9.81 when level
+        isCalibrated = true;
+        Serial.println(">>> FULL 3-AXIS CALIBRATION COMPLETE <<<");
+    }
+
+    // 3. APPLY BIAS CORRECTION
+    float cleanX = rawX - offsetX;
+    float cleanY = rawY - offsetY;
+    float cleanZ = rawZ - offsetZ;
+
+    // 4. CALCULATE ANGLES USING CLEAN DATA
+    // We use cleanZ now, which should range from +9.8 to -9.8
+    float rawRoll  = atan2(cleanY, cleanZ) * 57.29578f;
+    float rawPitch = atan2(-cleanX, sqrt(cleanY * cleanY + cleanZ * cleanZ)) * 57.29578f;
+
+    // 5. FILTERING
+    filteredPitch = (filteredPitch * filterAlpha) + (rawPitch * (1.0f - filterAlpha));
+    filteredRoll  = (filteredRoll * filterAlpha) + (rawRoll * (1.0f - filterAlpha));
+    
+    // Slip indicator
+    float rawSlip = cleanY / 9.81f;
+    filteredSlip = (filteredSlip * 0.9) + (rawSlip * 0.1);
+
+    // --- DEBUG ---
+    if (now - lastPrintTime >= 500) {
+        Serial.printf("CLEAN -> X:%.1f Y:%.1f Z:%.1f | P:%.1f R:%.1f\n", cleanX, cleanY, cleanZ, filteredPitch, filteredRoll);
+        lastPrintTime = now;
+
+        byte level = readRegister(IP5306_REG_READ1);
+  Serial.printf("Battery Level Bits: 0x%02X (0xE0=25%%, 0xC0=50%%, 0x80=75%%, 0x00=100%%)\n", level & 0xF0);
+  Serial.println("\n--- Status After Config ---");
+  printIP5306Status();
+   ledStat=!ledStat;
+   digitalWrite(LED,ledStat);
+
+
+
+    }
+
+    renderInstrument(filteredPitch, filteredRoll, filteredSlip);
+    if (millis()>15000)
+    {
+        //put the ESP32 to sleep
+        digitalWrite(LED,LOW);
+        pinMode(LED,INPUT);
+        Serial.println("Going to sleep");
+        delay(100);
+      //  esp_deep_sleep_start();
+      writeRegister(0,0x13);
+      writeRegister(1,0x20);
+      delay(100);
+      esp_deep_sleep_start();
+      delay(100);
+      Serial.println("We are not asleep....");
+      delay(2000);
+
+    }
+  
+}
+
+// --- API FUNCTIONS ---
+
+void setBoostKeepOn(bool en) {
+  // Reg 0x00 Bit 1: Boost output normally open (Always On)
+  writeRegisterBit(IP5306_REG_SYS_CTL0, 1, en);
+}
+
+void setPowerOffMethod(bool longPress) {
+  // Reg 0x01 Bit 7: 1 = Long Press to Close Boost, 0 = Short Press Twice
+  writeRegisterBit(IP5306_REG_SYS_CTL1, 7, longPress);
+}
+
+void setLightLoadTimeout(uint8_t mode) {
+  // Reg 0x02 Bits 3:2: 00=8s, 01=32s, 10=16s, 11=64s
+  byte val = readRegister(IP5306_REG_SYS_CTL2);
+  val &= ~(0b11 << 2);      // Clear bits 2 and 3
+  val |= (mode & 0b11) << 2; // Set new mode
+  writeRegister(IP5306_REG_SYS_CTL2, val);
+}
+
+// --- HELPER FUNCTIONS ---
+
+void writeRegister(byte reg, byte val) {
+  Wire.beginTransmission(IP5306_ADDR);
+  Wire.write(reg);
+  Wire.write(val);
+  Wire.endTransmission();
+}
+
+byte readRegister(byte reg) {
+  Wire.beginTransmission(IP5306_ADDR);
+  Wire.write(reg);
+  Wire.endTransmission(false);
+  Wire.requestFrom(IP5306_ADDR, 1);
+  return Wire.read();
+}
+
+void writeRegisterBit(byte reg, uint8_t bitNum, bool state) {
+  byte val = readRegister(reg);
+  if (state) val |= (1 << bitNum);
+  else val &= ~(1 << bitNum);
+  writeRegister(reg, val);
+}
+
+void printIP5306Status() {
+  byte r0 = readRegister(IP5306_REG_SYS_CTL0);
+  byte r1 = readRegister(IP5306_REG_SYS_CTL1);
+  byte read0 = readRegister(IP5306_REG_READ0);
+
+  Serial.printf("SYS_CTL0: 0x%02X | Boost: %s | Charger: %s\n", 
+                 r0, (r0 & 0x20) ? "ON" : "OFF", (r0 & 0x10) ? "ON" : "OFF");
+  Serial.printf("SYS_CTL1: 0x%02X | Off Method: %s\n", 
+                 r1, (r1 & 0x80) ? "Long Press" : "Double Click");
+  Serial.printf("Charge Status: %s\n", (read0 & 0x08) ? "CHARGING" : "DISCHARGING/IDLE");
+}

@@ -1,0 +1,219 @@
+#include "Map.h"
+#include <LittleFS.h>
+#include <math.h>
+
+extern LGFX_Sprite canvas;
+#define GPSBDEBUG
+
+// --- MAP DIMENSIONS ---
+//const int MAP_PIXEL_W = 3024; 
+//const int MAP_PIXEL_H = 5875;
+const int TILE_COLS = 17;
+const int TILE_ROWS = 33;
+
+/*
+// --- GPS BOUNDS ---
+const float MAP_LAT_MAX = 33.152979; 
+const float MAP_LAT_MIN = 31.268494; 
+const float MAP_LON_MAX = 35.620638; 
+const float MAP_LON_MIN = 34.485487; 
+*/
+
+
+void drawFloatingAlt(float alt, int x, int y) {
+    int aWhole = (int)abs(alt);
+    int aTens = aWhole % 100;
+    int aLeft = aWhole / 100;
+    float aFrac = (float)(aWhole % 20) / 20.0f;
+    int aTensRoll = (int)(aFrac * 18);
+    int aLeftRoll = (aTens >= 80) ? aTensRoll : 0;
+
+    canvas.fillRoundRect(x, y, 50, 26, 3, canvas.color565(30, 30, 30));
+    canvas.drawRoundRect(x, y, 50, 26, 3, cWhite);
+    canvas.setClipRect(x + 1, y + 1, 48, 24);
+    
+    canvas.setFont(&fonts::FreeSansBold12pt7b);
+    canvas.setTextDatum(top_right);
+    canvas.drawNumber(aLeft, x + 28, y + 2 + aLeftRoll);
+    if (aLeftRoll > 0) canvas.drawNumber(aLeft + 1, x + 28, y + 2 + aLeftRoll - 18);
+    
+    canvas.setFont(&fonts::FreeSansBold9pt7b);
+    canvas.setTextDatum(top_left);
+    char buf[4];
+    sprintf(buf, "%02d", (aTens / 20) * 20);
+    canvas.drawString(buf, x + 30, y + 4 + aTensRoll);
+    sprintf(buf, "%02d", ((aTens / 20) * 20 + 20) % 100);
+    canvas.drawString(buf, x + 30, y + 4 + aTensRoll - 18);
+    canvas.clearClipRect();
+}
+
+void drawFloatingSpeed(float speed, int x, int y) {
+    int sWhole = (int)speed;
+    float sFrac = speed - sWhole;
+    int sRoll = (int)(sFrac * 18);
+
+    canvas.fillRoundRect(x, y, 50, 26, 3, canvas.color565(30, 30, 30));
+    canvas.drawRoundRect(x, y, 50, 26, 3, cWhite);
+    canvas.setClipRect(x + 1, y + 1, 48, 24);
+    canvas.setFont(&fonts::FreeSansBold12pt7b);
+    canvas.setTextDatum(top_center);
+    
+    canvas.drawNumber(sWhole, x + 25, y + 2 + sRoll);
+    canvas.drawNumber(sWhole + 1, x + 25, y + 2 + sRoll - 18);
+    canvas.clearClipRect();
+}
+
+uint16_t tcx, tcy;
+bool exitMap;
+
+void renderMap(const FlightData &data) {
+    long int nn=millis();
+    exitMap = false;
+    const int tileSize = 180;
+    const int screenSize = 240;
+
+    // --- 1. GPS TO PIXEL TRANSLATION ---
+    float lonPct = (data.lon - MAP_LON_MIN) / (MAP_LON_MAX - MAP_LON_MIN);
+    float latPct = (MAP_LAT_MAX - data.lat) / (MAP_LAT_MAX - MAP_LAT_MIN);
+
+    // Position of aircraft in the total image
+    int currentMapX = (int)(lonPct * MAP_PIXEL_W);
+    int currentMapY = (int)(latPct * MAP_PIXEL_H);
+
+    // --- 2. VIEWPORT / CAMERA LOGIC ---
+    // Camera is centered on aircraft, worldX/Y is top-left of the 240x240 screen
+    int worldX = currentMapX - 120; 
+    int worldY = currentMapY - 120;
+
+    // Determine which tile the top-left corner of the screen falls into
+    int tileIdxX = (worldX >= 0) ? (worldX / tileSize) : ((worldX - tileSize + 1) / tileSize);
+    int tileIdxY = (worldY >= 0) ? (worldY / tileSize) : ((worldY - tileSize + 1) / tileSize);
+
+    // Pixel offset within that starting tile
+    int offsetX = worldX - (tileIdxX * tileSize);
+    int offsetY = worldY - (tileIdxY * tileSize);
+
+    canvas.fillSprite(0x0000);
+    //Serial.printf("1 Rendering took %d ms\n",millis()-nn);
+    // --- 3. TILE RENDERING ---
+    for (int tx = 0; tx < 3; tx++) {
+        for (int ty = 0; ty < 3; ty++) {
+            if (getCapTouch(&tcx, &tcy)) {
+                 if (tcx > 100 && tcx < 140 && tcy > 100 && tcy < 140) exitMap = true;
+            }
+            
+            int currTileX = tileIdxX + tx; 
+            int currTileY = tileIdxY + ty;
+
+            // Boundary Check: 0-16 for X, 0-32 for Y
+            if (currTileX < 0 || currTileX >= TILE_COLS || currTileY < 0 || currTileY >= TILE_ROWS) continue;
+
+            int dx = (tx * tileSize) - offsetX;
+            int dy = (ty * tileSize) - offsetY;
+
+            if (dx < screenSize && dx > -tileSize && dy < screenSize && dy > -tileSize) {
+                char path[32];
+                sprintf(path, "/t/%d/%d.jpg", currTileX, currTileY);
+                long timing=millis();
+                if (!exitMap) {
+                    File f = LittleFS.open(path, "r");
+                    long timing1=millis();
+                    if (f) {
+                        canvas.drawJpg(&f, dx, dy);
+                        long timing2=millis();
+                        f.close();
+                       Serial.printf("file access: %d ms  JPEG rendering %d ms \n",timing1-timing,timing2-timing1);
+                    }
+                }
+            }
+        }
+    }
+ 
+// Breadcrumbs
+
+   for (int i = 0; i < data.trailCount; i++) {
+    int sx = data.trailX[i] - worldX;
+    int sy = data.trailY[i] - worldY;
+
+    // Boundary check with a 2-pixel margin so dots don't "pop" in/out
+    if (sx >= -2 && sx < 242 && sy >= -2 && sy < 242) {
+        
+        // 1. Draw a 3px Black background (The "Halo")
+        canvas.fillCircle(sx, sy, 3, 0x0000); 
+        
+        // 2. Draw a 2px Neon color center
+        // Choose Magenta (0xF81F) or Cyan (0x07FF)
+        canvas.fillCircle(sx, sy, 2, 0xF81F); 
+    }
+}
+ //Serial.printf("2 endering took %d ms\n",millis()-nn);
+   // --- 4. AIRCRAFT FIGURE (Centered on Screen) ---
+    float rad = (data.heading - 90) * 0.0174533f;
+    float cosR = cos(rad); float sinR = sin(rad);
+    auto rotX = [&](float x, float y) { return 120 + (x * cosR - y * sinR); };
+    auto rotY = [&](float x, float y) { return 120 + (x * sinR + y * cosR); };
+
+    // Determine colors based on GPS status
+    uint16_t bodyColor;
+    uint16_t outlineColor;
+
+    if (data.gpsValid) {
+        bodyColor = canvas.color565(40, 40, 40); // Dark Grey
+        outlineColor = 0xFFFF;                  // White
+    } else {
+        bodyColor = 0xF800;                     // Red
+        outlineColor = 0xFFE0;                  // Yellow
+    }
+
+    // Wings
+    canvas.fillTriangle(rotX(0,-22), rotY(0,-22), rotX(0,22), rotY(0,22), rotX(10,0), rotY(10,0), bodyColor);
+    canvas.drawTriangle(rotX(0,-22), rotY(0,-22), rotX(0,22), rotY(0,22), rotX(10,0), rotY(10,0), outlineColor);
+    // Tail
+    canvas.fillTriangle(rotX(-12,-10), rotY(-12,-10), rotX(-12,10), rotY(-12,10), rotX(-5,0), rotY(-5,0), bodyColor);
+    canvas.drawTriangle(rotX(-12,-10), rotY(-12,-10), rotX(-12,10), rotY(-12,10), rotX(-5,0), rotY(-5,0), outlineColor);
+    // Fuselage
+    canvas.fillTriangle(rotX(25,0), rotY(25,0), rotX(-18,-3), rotY(-18,-3), rotX(-18,3), rotY(-18,3), bodyColor);
+    canvas.drawTriangle(rotX(25,0), rotY(25,0), rotX(-18,-3), rotY(-18,-3), rotX(-18,3), rotY(-18,3), outlineColor);
+
+
+if (data.GPSdebug) {
+        // --- GPS DEBUG OVERLAY ---
+        int debugX = 5;
+        int debugY = 95;
+        canvas.fillRoundRect(debugX, debugY, 90, 55, 3, canvas.color565(0, 0, 50)); // Dark Blue box
+        canvas.drawRoundRect(debugX, debugY, 90, 55, 3, cWhite);
+        
+        canvas.setTextDatum(top_left);
+        canvas.setFont(&fonts::Font0); // Use small compact font
+        canvas.setTextColor(cWhite);
+        
+        canvas.setCursor(debugX + 5, debugY + 5);
+        canvas.printf("Sats: %d", gps.satellites.value());
+        
+        canvas.setCursor(debugX + 5, debugY + 15);
+        canvas.printf("HDOP: %.1f", gps.hdop.hdop());
+        
+        canvas.setCursor(debugX + 5, debugY + 25);
+        // If Chars is 0, check your RX/TX wiring!
+        canvas.printf("Chars: %lu", gps.charsProcessed());
+        
+        canvas.setCursor(debugX + 5, debugY + 35);
+        if (gps.location.age() > 100000) {
+            canvas.setTextColor(0xF800); // Red
+            canvas.print("Fix: NONE");
+        } else {
+            canvas.setTextColor(0x07E0); // Green
+            canvas.printf("Age: %lums", gps.location.age());
+        }
+    }
+    else 
+    {
+        //show altitude and speed tapes
+          // 4. Overlays
+    drawFloatingSpeed(data.speed, 15, 110); 
+    drawFloatingAlt(data.alt, 175, 110);
+    }
+
+    canvas.pushSprite(0, 0);
+    ///Serial.printf("3 Rendering took %d ms\n",millis()-nn);
+}

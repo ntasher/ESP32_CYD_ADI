@@ -1,0 +1,404 @@
+#include "Config.h"
+#include "Display.h"
+#include "Sensors.h"
+#include "Persistence.h"
+#include <FS.h>
+#include <LittleFS.h>
+
+extern LGFX tft;
+
+// --- UTILITY FUNCTIONS ---
+void drawSplash(const char* path) { 
+    if (!LittleFS.exists(path)) {
+        return;
+    }
+    File file = LittleFS.open(path, "r");
+    if (!file) return;
+    tft.drawBmp(&file, 0, 0);
+    file.close();
+}
+
+int getMenuTouch() {
+    uint16_t tx, ty;
+    if (!getCapTouch(&tx, &ty)) return 0;
+
+    if (ty > 50 && ty < 150 && tx > 30 && tx < 210) return 1; // Center
+    if (ty >= 155 && ty < 210 && tx < 120) return 2;         // Bottom Left
+    if (ty >= 155 && ty < 210 && tx >= 120) return 3;        // Bottom Right
+    return 0;
+}
+
+void waitForRelease() {
+    unsigned long lastTouch = millis();
+    while (millis() - lastTouch < 150) {
+        if (getMenuTouch() != 0) {
+            lastTouch = millis(); 
+        }
+        delay(10);
+    }
+    delay(300); 
+}
+
+// --- UI DRAWING ---
+
+void drawConfigScreen(const char* title) {
+    tft.fillScreen(0x0000); 
+    tft.drawCircle(120, 120, 119, 0x4444); 
+
+    tft.setFont(&fonts::Font0); 
+    tft.setTextSize(2);         
+    tft.setTextColor(0xFFFF);
+    tft.setTextDatum(textdatum_t::top_left); 
+
+    tft.fillRoundRect(40, 60, 160, 80, 12, 0x014B); 
+    tft.drawRoundRect(40, 60, 160, 80, 12, 0xFFFF);
+    
+    int textX = 120 - (strlen(title) * 6); 
+    tft.setCursor(textX, 93);
+    tft.print(title);
+
+    tft.fillRoundRect(50, 160, 65, 35, 8, 0x3186); 
+    tft.setTextSize(1); 
+    tft.setCursor(68, 173);
+    tft.print("NEXT");
+
+    tft.fillRoundRect(125, 160, 65, 35, 8, 0xA000); 
+    tft.setCursor(145, 173);
+    tft.print("EXIT");
+}
+
+void drawMenuUI(const char* msg, const char* btn1, const char* btn2) {
+    tft.fillScreen(0x0000);
+    tft.setTextColor(0xFFFF);
+    tft.setTextDatum(textdatum_t::middle_center);
+    tft.setFont(&fonts::FreeSans12pt7b);
+    tft.drawString(msg, 120, 85);
+    
+    tft.setFont(&fonts::FreeSans9pt7b);
+    tft.drawRoundRect(45, 150, 70, 40, 8, 0xFFFF);
+    tft.drawString(btn1, 80, 170);
+
+    if (btn2 != nullptr && btn2[0] != '\0') {
+        tft.drawRoundRect(125, 150, 70, 40, 8, tft.color565(255, 50, 50));
+        tft.drawString(btn2, 160, 170);
+    }
+}
+
+// --- SUB-MENUS ---
+
+void setupGPSDebug() {
+    bool debugState = loadGPSDebug(); 
+    while(true) {
+        char msg[32];
+        sprintf(msg, "GPS Debug: %s", debugState ? "ON" : "OFF");
+        drawMenuUI(msg, "TOGGLE", "SAVE");
+        
+        int sel = 0;
+        while(!(sel = getMenuTouch())) delay(10);
+        
+        if (sel == 2) { // TOGGLE
+            debugState = !debugState;
+            waitForRelease();
+        } else if (sel == 3) { // SAVE
+            saveGPSDebug(debugState); 
+            waitForRelease();
+            break;
+        }
+    }
+}
+
+void setupAutoClock() {
+    int options[] = {0, 10, 30, 60};
+    const char* labels[] = {"NEVER", "10s", "30s", "60s"};
+    int currentIdx = 0;
+    int currentVal = loadClockTimeout();
+    for(int i=0; i<4; i++) if(options[i] == currentVal) currentIdx = i;
+
+    while(true) {
+        char msg[32];
+        sprintf(msg, "Clock: %s", labels[currentIdx]);
+        drawMenuUI(msg, "NEXT", "SAVE");
+        
+        int sel = 0;
+        while(!(sel = getMenuTouch())) delay(10);
+        
+        if (sel == 2) { // NEXT
+            currentIdx = (currentIdx + 1) % 4;
+            waitForRelease();
+        } else if (sel == 3) { // SAVE
+            saveClockTimeout(options[currentIdx]);
+            waitForRelease();
+            break;
+        }
+    }
+}
+
+void setupSimMode() {
+    bool simState = loadSimSetting();
+    int profile = loadSimProfile();
+    const char* aircraft[] = {"C-172", "B-737", "F-16"};
+
+    while(true) {
+        char msg[32];
+        if (!simState) sprintf(msg, "Sim: OFF");
+        else sprintf(msg, "Sim: %s", aircraft[profile]);
+
+        drawMenuUI(msg, "MODE", "EXIT");
+        
+        int sel = 0;
+        while(!(sel = getMenuTouch())) delay(10);
+        
+        if (sel == 2) { 
+            if (!simState) simState = true;
+            else if (profile < 2) profile++;
+            else { simState = false; profile = 0; }
+            saveSimSetting(simState);
+            saveSimProfile(profile);
+            waitForRelease();
+        } else if (sel == 3) { 
+            waitForRelease();
+            break;
+        }
+    }
+}
+
+void setupGyroCal() {
+    drawMenuUI("STAY STILL", "START", "EXIT");
+    waitForRelease();
+    while(true) {
+        int sel = getMenuTouch();
+        if (sel == 2) { 
+            tft.fillScreen(0x0000);
+            tft.drawString("CALIBRATING...", 120, 120);
+            calibrateGyro();  
+            drawMenuUI("GYRO SAVED", "OK", "");
+            waitForRelease();
+            while(getMenuTouch() == 0) delay(10);
+            break;
+        } else if (sel == 3) {
+            break;
+        }
+        delay(10);
+    }
+    waitForRelease();
+}
+
+void setupAccelLevel() {
+    bool confirmed = false;
+    waitForRelease();
+
+    while(!confirmed) {
+        float p, r;
+        getRawAccelAngles(p, r); 
+        
+        tft.startWrite(); 
+        tft.fillScreen(0x0000);
+        tft.drawCircle(120, 120, 119, 0x4444);
+        
+        tft.setTextColor(0xFFFF);
+        tft.setTextDatum(middle_center);
+        tft.setFont(&fonts::FreeSans12pt7b);
+        tft.drawString("LEVEL DEVICE", 120, 40);
+
+        tft.setFont(&fonts::FreeSans9pt7b);
+        char buf[32];
+        sprintf(buf, "Raw P: %2.1f", p);
+        tft.drawString(buf, 120, 80);
+        sprintf(buf, "Raw R: %2.1f", r);
+        tft.drawString(buf, 120, 105);
+        
+        tft.drawRoundRect(45, 150, 70, 40, 8, 0x07E0); 
+        tft.drawString("LEVEL", 80, 170);
+        tft.drawRoundRect(125, 150, 70, 40, 8, 0xA000); 
+        tft.drawString("EXIT", 160, 170);
+        tft.endWrite();
+
+        int sel = getMenuTouch();
+        if (sel == 2) { 
+            float pSum = 0, rSum = 0, sSum = 0;
+            for(int i=0; i<50; i++) {
+                float curP, curR, ax, ay, az;
+                getRawAccelAngles(curP, curR);
+                getRawAccel(ax, ay, az);
+                pSum += curP; rSum += curR; sSum += ay;
+                delay(5);
+            }
+            float finalP = pSum / 50.0f;
+            float finalR = rSum / 50.0f;
+            float finalS = sSum / 50.0f;
+
+            // Updated call with 3 arguments
+            saveAccelOffsets(finalP, finalR, finalS);
+            updateAccelOffsets(finalP, finalR); 
+            
+            drawMenuUI("SAVED", "OK", "");
+            waitForRelease();
+            while(getMenuTouch() != 1) delay(10);
+            confirmed = true;
+        } 
+        else if (sel == 3) { 
+            confirmed = true;
+        }
+        delay(50); 
+    }
+    waitForRelease();
+}
+
+void setupMagCal() {
+    drawMenuUI("ROTATE ALL WAYS", "START", "EXIT");
+    waitForRelease();
+
+    while(true) {
+        int sel = getMenuTouch();
+        if (sel == 3) return; // EXIT
+        if (sel == 2) break;  // START
+        delay(10);
+    }
+    
+    waitForRelease();
+    
+    // --- STEP 1: SENSOR-SPECIFIC WAKEUP ---
+    if (detectedMag == MAG_HP5883) {
+        writeReg(magAddr, 0x0B, 0x01); 
+        delay(20);
+        writeReg(magAddr, 0x00, 0x01);
+        writeReg(magAddr, 0x01, 0x01);
+        writeReg(magAddr, 0x02, 0x01);
+        writeReg(magAddr, 0x09, 0x1D); 
+        writeReg(magAddr, 0x0A, 0x01);
+    } else if (detectedMag == MAG_HMC) {
+        writeReg(magAddr, 0x02, 0x00); 
+    } else if (detectedMag == MAG_QMC) {
+        writeReg(magAddr, 0x09, 0x0D); 
+    }
+    delay(50);
+
+    tft.fillScreen(0x0000);
+    tft.setTextColor(0xFFFF);
+    tft.setTextDatum(middle_center);
+    tft.drawString("KEEP ROTATING...", 120, 80);
+
+    float xmin = 32767, xmax = -32768;
+    float ymin = 32767, ymax = -32768;
+    float zmin = 32767, zmax = -32768;
+
+    unsigned long startTime = millis();
+    const unsigned long duration = 30000; 
+
+    while (millis() - startTime < duration) {
+        float rx, ry, rz;
+        getRawMag(rx, ry, rz); 
+
+        if (rx < xmin) xmin = rx; if (rx > xmax) xmax = rx;
+        if (ry < ymin) ymin = ry; if (ry > ymax) ymax = ry;
+        if (rz < zmin) zmin = rz; if (rz > zmax) zmax = rz; // Corrected typo here
+
+        // UI Progress Bar
+        int elapsed = (millis() - startTime) / 1000;
+        int remaining = 30 - elapsed;
+        int barWidth = map(millis() - startTime, 0, duration, 0, 160);
+        
+        tft.startWrite();
+        tft.drawRect(40, 140, 162, 22, 0xFFFF);
+        tft.fillRect(41, 141, barWidth, 20, 0x07E0);
+        
+        char buf[16];
+        sprintf(buf, "%ds", remaining);
+        tft.fillRect(100, 100, 40, 30, 0x0000);
+        tft.drawString(buf, 120, 115);
+        tft.endWrite();
+        
+        delay(50); 
+    }
+
+    // --- STEP 3: DEBUG PRINTS ---
+    Serial.println("\n--- MAG CALIBRATION RESULTS ---");
+    Serial.printf("X: Min=%7.1f, Max=%7.1f, Range=%7.1f\n", xmin, xmax, xmax - xmin);
+    Serial.printf("Y: Min=%7.1f, Max=%7.1f, Range=%7.1f\n", ymin, ymax, ymax - ymin);
+    Serial.printf("Z: Min=%7.1f, Max=%7.1f, Range=%7.1f\n", zmin, zmax, zmax - zmin);
+
+    // --- STEP 4: CALCULATE & SAVE ---
+    float offX = (xmax + xmin) / 2.0f;
+    float offY = (ymax + ymin) / 2.0f;
+    float offZ = (zmax + zmin) / 2.0f;
+
+    Serial.printf("Calculated Offsets -> X: %.1f, Y: %.1f, Z: %.1f\n", offX, offY, offZ);
+    Serial.println("-------------------------------\n");
+
+    saveAdvancedMagCal(offX, offY, offZ, 1.0f, 1.0f, 1.0f);
+    setMagOffsets(offX, offY, offZ, 1.0f, 1.0f, 1.0f);
+
+    drawMenuUI("MAG SAVED", "OK", "");
+    waitForRelease();
+    while(getMenuTouch() == 0) delay(10);
+    waitForRelease();
+}
+
+
+void setupAHRSMode() {
+    bool isMahony = loadAHRSMode(); // false = STD, true = MAHONY
+    
+    while(true) {
+        char msg[32];
+        sprintf(msg, "AHRS: %s", isMahony ? "MAHONY" : "STD");
+        drawMenuUI(msg, "TOGGLE", "SAVE");
+        
+        int sel = 0;
+        while(!(sel = getMenuTouch())) delay(10);
+        
+        if (sel == 2) { // TOGGLE
+            isMahony = !isMahony;
+            waitForRelease();
+        } else if (sel == 3) { // SAVE
+            saveAHRSMode(isMahony);
+            waitForRelease();
+            break;
+        }
+    }
+}
+
+// --- MAIN MENU ---
+
+void runSetupMenu() {
+    int currentMenu = 0;
+    const int totalMenus = 7; 
+    const char* titles[] = {"SIMULATION", "MAGNETOMETER", "ACCEL LEVEL", "GYRO CAL", "AUTO-CLOCK","AHRS MODE", "GPS DEBUG"};
+    
+    while(true) {
+        drawConfigScreen(titles[currentMenu]); 
+        delay(500);
+        int selection = 0;
+        while (!(selection = getMenuTouch())) delay(10);
+
+        if (selection == 1) { 
+            waitForRelease();
+            if (currentMenu == 0) setupSimMode();
+            if (currentMenu == 1) setupMagCal();
+            if (currentMenu == 2) setupAccelLevel();
+            if (currentMenu == 3) setupGyroCal();
+            if (currentMenu == 4) setupAutoClock();
+            if (currentMenu == 5) setupAHRSMode(); 
+            if (currentMenu == 6) setupGPSDebug(); 
+        } 
+        else if (selection == 2) { 
+            currentMenu = (currentMenu + 1) % totalMenus;
+            waitForRelease();
+        } 
+        else if (selection == 3) { 
+            waitForRelease();
+            ESP.restart();
+            return; 
+        }
+    }
+}
+
+void getRawAccelAngles(float &p, float &r) {
+    float ax, ay, az;
+    getRawAccel(ax, ay, az); // This calls your S3 remapped raw accel
+    
+    // Calculate Pitch and Roll from Gravity vector
+    // Pitch: Rotation around Lateral axis
+    p = atan2(-ax, sqrt(ay * ay + az * az)) * 57.29578f;
+    // Roll: Rotation around Longitudinal axis
+    r = atan2(ay, az) * 57.29578f;
+}

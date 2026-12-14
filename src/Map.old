@@ -1,0 +1,82 @@
+#include "Map.h"
+
+extern LGFX_Sprite canvas; // Using your existing global sprite
+
+void initMap() {
+    if(!LittleFS.begin()) {
+        Serial.println("LittleFS Mount Failed in Map.cpp");
+    }
+}
+
+void renderMap(const MapState &state) {
+    const int tileSize = 180;
+    
+    // Calculate the top-left corner of the 240x240 viewport in the global map
+    int screenLeft = (int)state.x - 120;
+    int screenTop  = (int)state.y - 120;
+
+    // Determine starting tile indices
+    int startTileX = screenLeft / tileSize;
+    int startTileY = screenTop / tileSize;
+    
+    // Pixel offset within the start tile
+    int offsetX = screenLeft % tileSize;
+    int offsetY = screenTop % tileSize;
+
+    // Correction for negative offsets at map edges
+    if (offsetX < 0) offsetX += tileSize;
+    if (offsetY < 0) offsetY += tileSize;
+
+    canvas.fillSprite(0x0000); // Clear background
+
+    for (int tx = 0; tx < 3; tx++) {
+        for (int ty = 0; ty < 3; ty++) {
+            int currTileX = startTileX + tx;
+            int currTileY = startTileY + ty;
+
+            // Bounds check for your 3024x5875 map
+            // 3024 / 180 = ~16 tiles wide, 5875 / 180 = ~32 tiles high
+            if (currTileX < 0 || currTileX > 16 || currTileY < 0 || currTileY > 32) continue;
+
+            int drawX = (tx * tileSize) - offsetX;
+            int drawY = (ty * tileSize) - offsetY;
+
+            // Only decode if tile is visible
+            if (drawX < 240 && drawX > -tileSize && drawY < 240 && drawY > -tileSize) {
+                char path[32];
+                sprintf(path, "/t/%d/%d.jpg", currTileX, currTileY);
+                canvas.drawJpgFile(LittleFS, path, drawX, drawY);
+            }
+        }
+    }
+
+// --- Enhanced Aircraft Overlay ---
+    static LGFX_Sprite icon(&canvas); 
+    static bool iconCreated = false;
+    
+    if (!iconCreated) {
+        icon.createSprite(40, 40);
+        icon.setPivot(20, 20); // Center of the 40x40 icon
+        iconCreated = true;
+    }
+
+    // Draw the airplane shape
+    const int airplaneColor=0x8888;
+
+    icon.fillSprite(0); // 0 is the transparent color
+    icon.fillRoundRect(18, 5, 4, 30, 2,airplaneColor );  // Fuselage
+    icon.fillRoundRect(5, 15, 30, 4, 2, airplaneColor); // Wings
+    icon.fillRoundRect(12, 32, 16, 3, 1, airplaneColor); // Tail
+    icon.fillCircle(20, 10, 2, 0x03EF);           // Cockpit
+
+    // 1. Set the destination pivot on the canvas to the center of the screen
+    canvas.setPivot(120, 120);
+
+    // 2. Push rotated: angle first, then the transparent color
+    // This maps icon pivot (20,20) to canvas pivot (120,120)
+    icon.pushRotated(state.heading, 0);
+
+
+    canvas.pushSprite(0, 0);
+
+}

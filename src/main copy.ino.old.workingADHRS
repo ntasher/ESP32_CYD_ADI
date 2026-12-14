@@ -1,0 +1,89 @@
+#include <Wire.h>
+#include <LittleFS.h>
+#include "Sensors.h"
+#include "Display.h"
+#include "Persistence.h"
+#include "Config.h"
+#include "Sim.h"
+
+
+#define SHOW_MAP // Comment this out to show the PFD (Instruments)
+    
+bool simEnabled = false;
+const int BACKLIGHT_PIN = 3;
+FlightData currentAttitude = {};
+float pitchZoom, magDeclination;
+float offX, offY, offZ;
+
+// Fixed: Added missing declarations
+unsigned long lastTouchTime = 0;
+bool settingsChanged = false;
+
+void setup() {
+    Serial.begin(115200);
+    if(!LittleFS.begin(true)) Serial.println("LittleFS Fail");
+    
+    float ox, oy, oz, sx, sy, sz;
+    loadSettings(pitchZoom, magDeclination, ox, oy, oz, sx, sy, sz);
+    setMagOffsets(ox, oy, oz, sx, sy, sz);
+
+    initDisplay(BACKLIGHT_PIN); // Backlight stays LOW
+    Wire.begin(4, 5);
+    initSensors();
+   
+    drawSplash("/splash.bmp");
+    pinMode(BACKLIGHT_PIN,OUTPUT);
+    digitalWrite(BACKLIGHT_PIN, HIGH);
+
+    unsigned long startWait = millis();
+    bool enterSetup = false;
+    while(millis() - startWait < 2000) {
+        uint16_t tx, ty;
+        if(getCapTouch(&tx, &ty)) {
+            unsigned long holdStart = millis();
+            while(getCapTouch(&tx, &ty)) {
+                if(millis() - holdStart > 1000) {
+                    enterSetup = true;
+                    break;
+                }
+            }
+        }
+        if(enterSetup) break;
+    }
+
+    if(enterSetup) {
+        runSetupMenu();
+        ESP.restart();
+    }
+   
+    simEnabled = loadSimSetting();
+    if (simEnabled) {
+        currentAttitude.speed = 100.0f; // Starting speed
+        currentAttitude.alt = 2500.0f;  // Starting altitude
+    }
+}
+
+void loop() {
+    updateAHRS(currentAttitude, magDeclination, 0.12);
+
+    uint16_t tx, ty;
+    if (getCapTouch(&tx, &ty)) {
+        lastTouchTime = millis();
+        settingsChanged = true;
+        if (ty < 80) {
+            pitchZoom += (tx < 120) ? -0.05 : 0.05;
+            pitchZoom = constrain(pitchZoom, 3.0, 12.0);
+        } else if (ty > 180) {
+            magDeclination += (tx < 120) ? -0.5 : 0.5;
+        }
+    }
+
+    if (settingsChanged && (millis() - lastTouchTime > 5000)) {
+        saveSettings(pitchZoom, magDeclination);
+        settingsChanged = false;
+    }
+ //   currentAttitude.alt+=currentAttitude.pitch;
+ //   currentAttitude.alt=constrain(currentAttitude.alt,-1200,38000); 
+    updateSimulation(currentAttitude, simEnabled);
+    renderInstrument(currentAttitude, pitchZoom);
+}

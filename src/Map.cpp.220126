@@ -1,0 +1,140 @@
+#include "Map.h"
+#include <LittleFS.h>
+#include <math.h>
+
+extern LGFX_Sprite canvas;
+// cWhite is already defined in Display.h
+const uint16_t aircraftColor = 0x8888; 
+
+void drawFloatingAlt(float alt, int x, int y) {
+    int aWhole = (int)abs(alt);
+    int aTens = aWhole % 100;
+    int aLeft = aWhole / 100;
+    float aFrac = (float)(aWhole % 20) / 20.0f;
+    int aTensRoll = (int)(aFrac * 18);
+    int aLeftRoll = (aTens >= 80) ? aTensRoll : 0;
+
+    canvas.fillRoundRect(x, y, 50, 26, 3, canvas.color565(30, 30, 30));
+    canvas.drawRoundRect(x, y, 50, 26, 3, cWhite);
+
+    canvas.setClipRect(x + 1, y + 1, 48, 24);
+    
+    canvas.setFont(&fonts::FreeSansBold12pt7b);
+    canvas.setTextDatum(top_right);
+    canvas.drawNumber(aLeft, x + 28, y + 2 + aLeftRoll);
+    if (aLeftRoll > 0) canvas.drawNumber(aLeft + 1, x + 28, y + 2 + aLeftRoll - 18);
+    
+    canvas.setFont(&fonts::FreeSansBold9pt7b);
+    canvas.setTextDatum(top_left);
+    char buf[4];
+    sprintf(buf, "%02d", (aTens / 20) * 20);
+    canvas.drawString(buf, x + 30, y + 4 + aTensRoll);
+    sprintf(buf, "%02d", ((aTens / 20) * 20 + 20) % 100);
+    canvas.drawString(buf, x + 30, y + 4 + aTensRoll - 18);
+
+    canvas.clearClipRect();
+}
+
+void drawFloatingSpeed(float speed, int x, int y) {
+    int sWhole = (int)speed;
+    float sFrac = speed - sWhole;
+    int sRoll = (int)(sFrac * 18);
+
+    canvas.fillRoundRect(x, y, 50, 26, 3, canvas.color565(30, 30, 30));
+    canvas.drawRoundRect(x, y, 50, 26, 3, cWhite);
+
+    canvas.setClipRect(x + 1, y + 1, 48, 24);
+    canvas.setFont(&fonts::FreeSansBold12pt7b);
+    canvas.setTextDatum(top_center);
+    
+    canvas.drawNumber(sWhole, x + 25, y + 2 + sRoll);
+    canvas.drawNumber(sWhole + 1, x + 25, y + 2 + sRoll - 18);
+
+    canvas.clearClipRect();
+}
+
+uint16_t tcx, tcy;
+bool exitMap;
+
+void renderMap(const FlightData &data) {
+    exitMap=false;
+    const int tileSize = 180;
+    const int screenSize = 240;
+
+    int worldX = (int)data.mapX - 120; 
+    int worldY = (int)data.mapY - 120;
+
+    int tileIdxX = (worldX >= 0) ? (worldX / tileSize) : ((worldX - tileSize + 1) / tileSize);
+    int tileIdxY = (worldY >= 0) ? (worldY / tileSize) : ((worldY - tileSize + 1) / tileSize);
+
+    int offsetX = worldX - (tileIdxX * tileSize);
+    int offsetY = worldY - (tileIdxY * tileSize);
+
+    canvas.fillSprite(0x0000);
+
+    for (int tx = 0; tx < 3; tx++) {
+        for (int ty = 0; ty < 3; ty++) {
+        if (getCapTouch(&tcx, &tcy)) {
+             if (tcx > 100 && tcx < 140 && tcy > 100 && tcy < 140) exitMap=true;
+        
+        }
+            int currTileX = tileIdxX + tx; 
+            int currTileY = tileIdxY + ty;
+            if (currTileX < 0 || currTileX > 32 || currTileY < 0 || currTileY > 64) continue;
+
+            int dx = (tx * tileSize) - offsetX;
+            int dy = (ty * tileSize) - offsetY;
+
+            if (dx < screenSize && dx > -tileSize && dy < screenSize && dy > -tileSize) {
+                char path[32];
+                sprintf(path, "/t/%d/%d.jpg", currTileX, currTileY);
+                if (!exitMap) {
+                    File f = LittleFS.open(path, "r");
+                    if (f) {
+                        canvas.drawJpg(&f, dx, dy);
+                        f.close();
+                    }
+                }
+            }
+        }
+    }
+
+  
+
+// --- High-Performance Airplane Figure ---
+    float rad = (data.heading - 90) * 0.0174533f;
+    float cosR = cos(rad);
+    float sinR = sin(rad);
+
+    // Lambda to handle rotation and translation to screen center (120, 120)
+    auto rotX = [&](float x, float y) { return 120 + (x * cosR - y * sinR); };
+    auto rotY = [&](float x, float y) { return 120 + (x * sinR + y * cosR); };
+
+    uint16_t darkGrey = canvas.color565(40, 40, 40);
+
+    // 1. WINGS TRIANGLE
+    int wTipL_x = rotX(0, -22), wTipL_y = rotY(0, -22);
+    int wTipR_x = rotX(0, 22),  wTipR_y = rotY(0, 22);
+    int wRoot_x = rotX(10, 0),  wRoot_y = rotY(10, 0); // Forward point of wing block
+    canvas.fillTriangle(wTipL_x, wTipL_y, wTipR_x, wTipR_y, wRoot_x, wRoot_y, darkGrey);
+    canvas.drawTriangle(wTipL_x, wTipL_y, wTipR_x, wTipR_y, wRoot_x, wRoot_y, 0xFFFF);
+
+    // 2. TAIL TRIANGLE
+    int tTipL_x = rotX(-12, -10), tTipL_y = rotY(-12, -10);
+    int tTipR_x = rotX(-12, 10),  tTipR_y = rotY(-12, 10);
+    int tRoot_x = rotX(-5, 0),    tRoot_y = rotY(-5, 0);
+    canvas.fillTriangle(tTipL_x, tTipL_y, tTipR_x, tTipR_y, tRoot_x, tRoot_y, darkGrey);
+    canvas.drawTriangle(tTipL_x, tTipL_y, tTipR_x, tTipR_y, tRoot_x, tRoot_y, 0xFFFF);
+
+    // 3. FUSELAGE (Main Body)
+    int nose_x = rotX(25, 0),   nose_y = rotY(25, 0);
+    int bodyL_x = rotX(-18, -3), bodyL_y = rotY(-18, -3);
+    int bodyR_x = rotX(-18, 3),  bodyR_y = rotY(-18, 3);
+    canvas.fillTriangle(nose_x, nose_y, bodyL_x, bodyL_y, bodyR_x, bodyR_y, darkGrey);
+    canvas.drawTriangle(nose_x, nose_y, bodyL_x, bodyL_y, bodyR_x, bodyR_y, 0xFFFF);
+    // 4. Overlays
+    drawFloatingSpeed(data.speed, 15, 110); 
+    drawFloatingAlt(data.alt, 175, 110);
+
+    canvas.pushSprite(0, 0);
+}

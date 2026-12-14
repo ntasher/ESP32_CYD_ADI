@@ -1,0 +1,156 @@
+#include <Arduino.h>
+#include <Wire.h> 
+#include "LGFX_Config.h"
+
+static LGFX tft;                 
+static LGFX_Sprite canvas(&tft); 
+static LGFX_Sprite world(&tft);  
+
+uint16_t SKY_T, SKY_M, SKY_L, ERT_T, ERT_B;
+const uint16_t cWhite = 0xFFFF, cBlack = 0x0000, cYellow = 0xFFE0;
+const int side = 240; 
+const int degPerPixel = 8; 
+
+// --- SCANNER & DEBUG VARIABLES ---
+unsigned long lastScanTime = 0;
+unsigned long lastPrintTime = 0;
+
+uint16_t blend(uint16_t c1, uint16_t c2, float p) {
+    p = constrain(p, 0.0f, 1.0f);
+    uint16_t r1 = (c1 >> 11) & 0x1F, g1 = (c1 >> 5) & 0x3F, b1 = c1 & 0x1F;
+    uint16_t r2 = (c2 >> 11) & 0x1F, g2 = (c2 >> 5) & 0x3F, b2 = c2 & 0x1F;
+    uint16_t r = r1 + (r2 - r1) * p;
+    uint16_t g = g1 + (g2 - g1) * p;
+    uint16_t b = b1 + (b2 - b1) * p;
+    return (r << 11) | (g << 5) | b;
+}
+
+void scanI2C() {
+    Serial.println("\n--- Scanning I2C Bus (Pins 4, 5) ---");
+    byte count = 0;
+    for (byte address = 1; address < 127; address++) {
+        Wire.beginTransmission(address);
+        byte error = Wire.endTransmission();
+        if (error == 0) {
+            Serial.printf("Found device at 0x%02X", address);
+            if (address == 0x15) Serial.print(" (Touch Controller)");
+            if (address == 0x68) Serial.print(" (MPU-6050 Target)");
+            Serial.println();
+            count++;
+        }
+    }
+    if (count == 0) Serial.println("No I2C devices found.");
+    Serial.println("------------------------------------\n");
+}
+
+void renderInstrument(float pitch, float roll, float slip) {
+    int cx = 120, cy = 120;
+    world.fillSprite(cBlack);
+    int horizonY = cy + (pitch * degPerPixel); 
+    
+    for (int y = 0; y < side; y++) {
+        uint16_t col;
+        if (y < horizonY) {
+            float p = (float)y / (float)max(1, horizonY);
+            col = (p < 0.5) ? blend(SKY_T, SKY_M, p * 2.0) : blend(SKY_M, SKY_L, (p - 0.5) * 2.0);
+        } else {
+            float p = 0.2 + (0.8 * (float)(y - horizonY) / (float)max(1, side - horizonY));
+            col = blend(ERT_T, ERT_B, p);
+        }
+        world.drawFastHLine(0, y, side, col);
+    }
+
+    for (float i = -90; i <= 90; i += 2.5) {
+        int yPos = horizonY - (i * degPerPixel);
+        if (yPos > -20 && yPos < side + 20) {
+            int w = (fmod(abs(i), 10.0) == 0) ? 80 : ((fmod(abs(i), 5.0) == 0) ? 45 : 20);
+            world.drawFastHLine(cx - w/2, yPos, w, cWhite);
+            if (fmod(abs(i), 5.0) == 0 && abs(i) > 0) {
+                world.setTextColor(cWhite);
+                world.setCursor(cx - (w/2) - 18, yPos - 4); world.printf("%d", (int)abs(i));
+                world.setCursor(cx + (w/2) + 5, yPos - 4); world.printf("%d", (int)abs(i));
+            }
+        }
+    }
+
+    int rollTicks[] = {-60, -45, -30, -20, -10, 0, 10, 20, 30, 45, 60};
+    for (int t : rollTicks) {
+        float rad = (t - 90) * 0.0174533f;
+        int x1 = cx + cos(rad) * 115, y1 = cy + sin(rad) * 115;
+        if (t == 0) world.fillTriangle(cx + cos(rad)*104, cy + sin(rad)*104, x1-6, y1, x1+6, y1, cWhite);
+        else if (abs(t) == 45) world.fillSmoothCircle(cx + cos(rad)*110, cy + sin(rad)*110, 3, cWhite);
+        else {
+            int len = (abs(t) == 30 || abs(t) == 60) ? 12 : 6;
+            world.drawLine(x1, y1, cx + cos(rad)*(115-len), cy + sin(rad)*(115-len), cWhite);
+        }
+    }
+
+    canvas.fillSprite(cBlack);
+    world.pushRotated(&canvas, roll, cBlack);
+
+    int offsetY = 15; 
+    canvas.fillTriangle(cx, offsetY, cx - 10, offsetY + 15, cx + 10, offsetY + 15, cWhite);
+    int slipY = offsetY + 17;
+    canvas.drawFastVLine(cx - 15, slipY, 10, cWhite);
+    canvas.drawFastVLine(cx + 15, slipY, 10, cWhite);
+    int brickX = cx + (slip * 30);
+    canvas.fillRect(brickX - 10, slipY + 2, 20, 6, cWhite);
+
+    canvas.fillRect(cx - 70, cy - 2, 45, 6, cYellow); 
+    canvas.fillRect(cx - 30, cy - 2, 6, 15, cYellow); 
+    canvas.fillRect(cx + 25, cy - 2, 45, 6, cYellow); 
+    canvas.fillRect(cx + 25, cy - 2, 6, 15, cYellow); 
+    canvas.fillCircle(cx, cy, 5, cYellow);
+
+    tft.startWrite();
+    canvas.pushSprite(0, 0);
+    tft.endWrite();
+}
+
+void setup() {
+    Serial.begin(115200);
+    delay(1000); 
+    Serial.println("Garmin ADI Booting...");
+
+    // Initialize I2C on Pins 4 (SDA) and 5 (SCL)
+    Wire.begin(4, 5); 
+
+    pinMode(3, OUTPUT); digitalWrite(3, HIGH);
+    tft.init();
+    tft.setRotation(0);
+    
+    SKY_T = tft.color565(0, 25, 110); SKY_M = tft.color565(0, 90, 200); SKY_L = tft.color565(155, 215, 255);
+    ERT_T = tft.color565(145, 95, 35); ERT_B = tft.color565(45, 22, 2);
+
+    canvas.setColorDepth(16);
+    canvas.createSprite(240, 240);
+    world.setColorDepth(16);
+    world.createSprite(240, 240);
+    world.setPivot(120, 120);
+
+    // Initial scan at boot
+    scanI2C();
+}
+
+void loop() {
+    unsigned long currentMillis = millis();
+
+    // 1. Run I2C Scanner every 5 seconds
+    if (currentMillis - lastScanTime >= 5000) {
+        scanI2C();
+        lastScanTime = currentMillis;
+    }
+
+    // 2. Simulated values
+    float p = 15 * sin(currentMillis / 500.0f);
+    float r = 15 * sin(currentMillis / 700.0f);
+    float s = 0.5 * sin(currentMillis / 2500.0f);
+
+    // 3. Serial Debug Print every 1 second
+    if (currentMillis - lastPrintTime >= 1000) {
+        Serial.printf("P: %.1f R: %.1f S: %.2f\n", p, r, s);
+        lastPrintTime = currentMillis;
+    }
+
+    renderInstrument(p, r, s);
+}
