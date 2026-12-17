@@ -979,6 +979,39 @@ void setMagOffsets(float ox, float oy, float oz, float sx, float sy, float sz) {
     magScaleX = constrain(sx, 0.25f, 4.0f);
     magScaleY = constrain(sy, 0.25f, 4.0f);
     magScaleZ = constrain(sz, 0.25f, 4.0f);
+    hdgFilterInit = false;
+}
+
+// Samples live tilt-compensated raw magnetic heading (0..360 deg, without northCorrection/magOffset)
+// Works during boot config menu BEFORE SensorTask starts!
+bool sampleLiveRawHeading(float &outRawHeadingDeg) {
+    if (detectedMag == MAG_NONE) return false;
+    float rx = 0, ry = 0, rz = 0;
+    if (!getRawMag(rx, ry, rz)) return false;
+    if (fabsf(rx) >= 32000.0f || fabsf(ry) >= 32000.0f || fabsf(rz) >= 32000.0f) return false;
+    if (rx == 0.0f && ry == 0.0f && rz == 0.0f) return false;
+
+    float mx, my, mz;
+    mapMagToBody(rx, ry, rz, mx, my, mz);
+
+    float pitchDeg = 0.0f, rollDeg = 0.0f;
+    getRawAccelAngles(pitchDeg, rollDeg);
+    const float deg2rad = 0.0174532925f;
+    const float rad2deg = 57.2957795f;
+    float pitchRad = constrain(pitchDeg, -80.0f, 80.0f) * deg2rad;
+    float rollRad  = rollDeg * deg2rad;
+
+    float cosP = cosf(pitchRad), sinP = sinf(pitchRad);
+    float cosR = cosf(rollRad),  sinR = sinf(rollRad);
+
+    float Xh = mx * cosP + my * sinR * sinP + mz * cosR * sinP;
+    float Yh = my * cosR - mz * sinR;
+
+    float h = atan2f(-Yh, Xh) * rad2deg;
+    while (h < 0.0f) h += 360.0f;
+    while (h >= 360.0f) h -= 360.0f;
+    outRawHeadingDeg = h;
+    return true;
 }
 
 void setAccelBiases(float bx, float by, float bz) {

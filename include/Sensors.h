@@ -133,6 +133,7 @@ void getRawAccel(float &x, float &y, float &z);
 void getRawAccelAngles(float &p, float &r);
 void getCompensatedAngles(float &p, float &r);
 void setMagOffsets(float ox, float oy, float oz, float sx, float sy, float sz);
+bool sampleLiveRawHeading(float &outRawHeadingDeg);
 void setAccelBiases(float bx, float by, float bz);
 bool isMoving();
 void updateAccelOffsets(float p, float r);

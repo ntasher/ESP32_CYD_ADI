@@ -8,6 +8,7 @@
 extern LGFX tft;
 extern FlightData currentAttitude; // Accessing northCorrection from your struct
 extern bool simEnabled;
+extern float magDeclination;
 
 // --- FORWARD DECLARATIONS ---
 // This ensures the main menu can "see" all functions regardless of their order in the file
@@ -178,7 +179,16 @@ void drawMenuUI(const char* msg, const char* btn1, const char* btn2) {
 
 void setupNorthCal() {
     waitForRelease();
+    float liveRaw = 0.0f;
+    bool haveLive = false;
     while(true) {
+        if (sampleLiveRawHeading(liveRaw)) {
+            haveLive = true;
+        }
+        float dispHdg = haveLive ? (liveRaw + currentAttitude.northCorrection) : currentAttitude.heading;
+        while (dispHdg < 0.0f) dispHdg += 360.0f;
+        while (dispHdg >= 360.0f) dispHdg -= 360.0f;
+
         tft.startWrite();
         tft.fillScreen(0x0000);
         tft.setTextColor(0xFFFF);
@@ -187,7 +197,7 @@ void setupNorthCal() {
         tft.drawString("POINT NORTH", 120, 60);
 
         char buf[32];
-        sprintf(buf, "Hdg: %03.0f", currentAttitude.heading);
+        sprintf(buf, "Hdg: %03.0f", dispHdg);
         tft.drawString(buf, 120, 100);
 
         tft.setFont(&fonts::FreeSans9pt7b);
@@ -199,20 +209,22 @@ void setupNorthCal() {
 
         int sel = getMenuTouch();
         if (sel == 2) { // SET
-            // strip existing correction to find raw deviation
-            float currentRaw = currentAttitude.heading - currentAttitude.northCorrection;
+            float currentRaw = haveLive ? liveRaw : (currentAttitude.heading - currentAttitude.northCorrection);
             while(currentRaw < 0) currentRaw += 360;
             while(currentRaw >= 360) currentRaw -= 360;
 
-            currentAttitude.northCorrection = -currentRaw; 
+            float corr = -currentRaw;
+            if (corr < -180.0f) corr += 360.0f;
+            currentAttitude.northCorrection = corr;
             saveNorthOffset(currentAttitude.northCorrection); // Persist to NVS
-            
+            Serial.printf("North Cal Saved: raw=%.1f -> northCorrection=%.1f\n", currentRaw, corr);
+
             drawMenuUI("NORTH SAVED", "OK", "");
             waitForRelease();
             while(getMenuTouch() == 0) delay(10);
             break;
         } else if (sel == 3) break; // BACK
-        delay(100); 
+        delay(80);
     }
     waitForRelease();
 }
@@ -279,7 +291,12 @@ void setupMagCal() {
 
         saveAdvancedMagCal(ox, oy, oz, sx, sy, sz);
         setMagOffsets(ox, oy, oz, sx, sy, sz);
-        Serial.printf("Mag Cal Saved (%d pts): Off(%.1f,%.1f,%.1f) Scale(%.2f,%.2f,%.2f)\n",
+        // Clear any stale manual North/Declination trim from previous calibrations!
+        currentAttitude.northCorrection = 0.0f;
+        magDeclination = 0.0f;
+        saveNorthOffset(0.0f);
+        zeroMagSettings();
+        Serial.printf("Mag Cal Saved (%d pts): Off(%.1f,%.1f,%.1f) Scale(%.2f,%.2f,%.2f) [NorthCorr & MagDecl zeroed]\n",
                       validSamples, ox, oy, oz, sx, sy, sz);
         drawMenuUI("MAG SAVED", "OK", "");
     } else {

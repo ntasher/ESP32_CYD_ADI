@@ -138,10 +138,10 @@ void handleSerialCommands() {
                           ss.accX, ss.accY, ss.accZ,
                           sqrtf(ss.accX * ss.accX + ss.accY * ss.accY + ss.accZ * ss.accZ));
             Serial.printf("Gyro    : X:%6.2f Y:%6.2f Z:%6.2f DPS\n", ss.gyroX, ss.gyroY, ss.gyroZ);
-            Serial.printf("Mag     : %s (%s, errs=%lu) | Raw: X:%.0f Y:%.0f Z:%.0f\n",
+            Serial.printf("Mag     : %s (%s, errs=%lu) | Raw: X:%.0f Y:%.0f Z:%.0f | NCorr:%+.1f Decl:%+.1f\n",
                           magNames[constrain((int)detectedMag, 0, 4)],
                           ss.magHealthy ? "OK" : "OFF/ERR", (unsigned long)ss.magErrorCount,
-                          ss.magX, ss.magY, ss.magZ);
+                          ss.magX, ss.magY, ss.magZ, fd.northCorrection, magDeclination);
             Serial.printf("AHRS    : Mode:%d | KP:%.2f (idx %d) | KI:%.3f (idx %d) | CentG:%+.3f\n",
                           currentAHRSMode, kpValues[kpIdx], kpIdx, kiValues[kiIdx], kiIdx, fd.centripetal_gf);
             Serial.printf("VibFilt : %s (lvl %d) | SpdThresh: %d KT | Active: %s\n",
@@ -196,6 +196,12 @@ void handleSerialCommands() {
         } else if (cmd == "CALGYRO") {
             Serial.println("Calibrating stationary gyro biases...");
             calibrateGyro();
+        } else if (cmd == "ZERONORTH") {
+            currentAttitude.northCorrection = 0.0f;
+            magDeclination = 0.0f;
+            saveNorthOffset(0.0f);
+            zeroMagSettings();
+            Serial.println(">> Zeroed northCorrection and magDeclination in NVS");
         } else if (cmd == "RESETAHRS") {
             resetAHRS();
             Serial.println(">> AHRS state reset");
@@ -345,6 +351,8 @@ void setup() {
     float ox, oy, oz, sx, sy, sz;
     loadSettings(pitchZoom, magDeclination, ox, oy, oz, sx, sy, sz);
     loadNorthOffset(currentAttitude.northCorrection);
+    Serial.printf("Heading Trim: NorthCorr=%+.1f deg | MagDecl=%+.1f deg\n",
+                  currentAttitude.northCorrection, magDeclination);
 
     // 6. Boot Config Menu Entrance Window
     uint32_t startTime = millis();
