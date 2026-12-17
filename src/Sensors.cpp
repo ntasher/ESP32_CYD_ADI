@@ -884,15 +884,16 @@ static void mapMagToBody(float rawMx, float rawMy, float rawMz, float &mx, float
     float calMy = (rawMy - magOffY) * magScaleY;
     float calMz = (rawMz - magOffZ) * magScaleZ;
 
-    // Body frame: mx = Forward, my = Right, mz = Down
+    // True Aircraft Body NED frame: mx = Forward (North at 0 deg), my = Right (East at 0 deg), mz = Down
+    // Matches the original verified hardware mounting where atan2(old_mx, old_my) == atan2(-my, mx) == 0 deg at North!
     if (detectedMag == MAG_HMC) {
-        mx =  calMx;
-        my = -calMy;
+        mx = -calMy;
+        my = -calMx;
         mz = -calMz;
     } else {
-        // HP5883 / QMC mount: Sensor X = Right, Sensor Y = Back, Sensor Z = Up
-        mx = -calMy;
-        my =  calMx;
+        // HP5883 / QMC mount on CYD PCB: Sensor +X = Forward, Sensor +Y = Right, Sensor +Z = Up
+        mx =  calMx;
+        my =  calMy;
         mz = -calMz;
     }
 }
